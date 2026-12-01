@@ -25,6 +25,7 @@ send_wrapper = "0.6"
 web-sys = { version = "0.3.107", features = [
   "Window",
   "Location",
+  "History",
   "console",
   "Document",
   "Storage",

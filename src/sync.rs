@@ -19,7 +19,7 @@ use leptos::prelude::*;
 use send_wrapper::SendWrapper;
 use sha2::Sha256;
 use wasm_bindgen::closure::Closure;
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{BinaryType, WebSocket};
 
 use crate::todo::{self, Todo};
@@ -33,7 +33,7 @@ pub fn log_info(msg: &str) {
 }
 
 pub fn log_err(msg: &str) {
-    web_sys::console::error_1(&format!("[rust-todo] {msg}").into());
+    web_sys::console::error_1(&format!("[rust-todo] {msg}\").into());
 }
 
 const BROKERS: &[&str] = &[
@@ -139,6 +139,31 @@ pub fn normalize_token_input(raw: &str) -> String {
 
 pub fn token_is_valid(token: &str) -> bool {
     token.len() == 64 && hex_decode(token).is_some()
+}
+
+/// Extract a valid `#pair=<64-hex>` token from `window.location.hash` at boot
+/// and scrub the URL via `history.replaceState` so the secret does not linger
+/// in browser history or leave a trailing `#`.
+fn consume_url_pair_token() -> Option<String> {
+    let win = web_sys::window()?;
+    let loc = win.location();
+    let hash = loc.hash().ok()?;
+    if !hash.contains("pair=") {
+        return None;
+    }
+    let tok = normalize_token_input(&hash);
+    if !token_is_valid(&tok) {
+        return None;
+    }
+    if let Ok(history) = win.history() {
+        let pathname = loc.pathname().unwrap_or_else(|_| "/".to_string());
+        let search = loc.search().unwrap_or_default();
+        let clean_url = format!("{pathname}{search}");
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&clean_url));
+    } else {
+        let _ = loc.set_hash("");
+    }
+    Some(tok)
 }
 
 struct DerivedKeys {
@@ -504,7 +529,9 @@ fn schedule_sync_handshake(inner: Rc<Inner>, gen: u64) {
             let _ = send_encrypted(&inner_retry, &SyncPayload::SyncReq);
             let snap = inner_retry.todos.get_untracked();
             if !snap.is_empty() {
-                let _ = send_encrypted(&inner_retry, &SyncPayload::State(snap));
+                if send_encrypted(&inner_retry, &SyncPayload::State(snap)) {
+                    inner_retry.dirty.set(false);
+                }
             }
         });
     }
@@ -546,6 +573,7 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
         ));
         return;
     };
+
     // Replay check only after AEAD authentication succeeds so unauthenticated
     // noise packets on a public topic cannot poison sequence counters.
     {
@@ -564,12 +592,16 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
 
     let first_contact = !inner.peer_seen.get_untracked();
     inner.peer_seen.set(true);
-    inner.pair_feedback.set(format!("Paired · peer {} active", wire.s));
+    inner
+        .pair_feedback
+        .set(format!("Paired · peer {} active", wire.s));
 
     match sync_msg {
         SyncPayload::SyncReq => {
             let items = inner.todos.get_untracked();
-            let _ = send_encrypted(inner, &SyncPayload::State(items));
+            if send_encrypted(inner, &SyncPayload::State(items)) {
+                inner.dirty.set(false);
+            }
             inner.status.set("synced with peer (E2EE)".into());
         }
         SyncPayload::State(incoming) => {
@@ -596,10 +628,10 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
                 }
                 inner.persist_todos(list);
             });
-            if first_contact {
+            if first_contact || inner.dirty.get() {
                 let items = inner.todos.get_untracked();
-                if !items.is_empty() {
-                    let _ = send_encrypted(inner, &SyncPayload::State(items));
+                if !items.is_empty() && send_encrypted(inner, &SyncPayload::State(items)) {
+                    inner.dirty.set(false);
                 }
             }
             inner.status.set("synced with peer (E2EE)".into());
@@ -796,15 +828,38 @@ pub struct SyncHandle {
 }
 
 pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
-    let token = ls_get(K_TOKEN).filter(|t| token_is_valid(t)).unwrap_or_else(|| {
-        let fresh = new_token_hex();
-        ls_set(K_TOKEN, &fresh);
-        fresh
-    });
+    let stored_token = ls_get(K_TOKEN).filter(|t| token_is_valid(t));
+    let url_pair_token = consume_url_pair_token();
 
-    // Hydrate encrypted local todos on startup before connecting.
-    let initial_todos = load_encrypted_todos(&token);
+    // Load any existing local encrypted todos under the prior stored token first
+    // so pairing via #pair=<token> preserves and merges local offline tasks.
+    let mut initial_todos = stored_token
+        .as_deref()
+        .map(load_encrypted_todos)
+        .unwrap_or_default();
+    if initial_todos.is_empty() {
+        let legacy = todo::load_legacy();
+        if !legacy.is_empty() {
+            todo::clear_legacy();
+            initial_todos = legacy;
+        }
+    }
+
+    let paired_on_boot = url_pair_token.is_some();
+    let token = url_pair_token
+        .or(stored_token)
+        .unwrap_or_else(|| {
+            let fresh = new_token_hex();
+            ls_set(K_TOKEN, &fresh);
+            fresh
+        });
+
+    if paired_on_boot {
+        ls_set(K_TOKEN, &token);
+        ls_del(K_SEEN);
+    }
     if !initial_todos.is_empty() {
+        save_encrypted_todos(&token, &initial_todos);
         todos.set(initial_todos);
     }
 
@@ -819,15 +874,28 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         ls_set(K_NODE, &id);
         id
     });
-    let last_seen: HashMap<String, u64> = ls_get(K_SEEN)
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default();
+    let last_seen: HashMap<String, u64> = if paired_on_boot {
+        HashMap::new()
+    } else {
+        ls_get(K_SEEN)
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default()
+    };
 
     let token_hex = RwSignal::new(token);
-    let status = RwSignal::new("connecting...".to_string());
-    let pair_feedback = RwSignal::new(String::new());
+    let status = RwSignal::new(if paired_on_boot {
+        "connecting to paired room...".to_string()
+    } else {
+        "connecting...".to_string()
+    });
+    let pair_feedback = RwSignal::new(if paired_on_boot {
+        "Sync link detected — connecting to room...".to_string()
+    } else {
+        String::new()
+    });
     let peer_seen = RwSignal::new(false);
     let epoch_sig = RwSignal::new(epoch);
+    let boot_dirty = paired_on_boot && !todos.get_untracked().is_empty();
 
     let inner = Rc::new(Inner {
         todos,
@@ -845,7 +913,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         broker_idx: Cell::new(0),
         generation: Cell::new(0),
         reconnect_pending: Cell::new(false),
-        dirty: Cell::new(false),
+        dirty: Cell::new(boot_dirty),
         _vis_cb: RefCell::new(None),
         _online_cb: RefCell::new(None),
         _ping_cb: RefCell::new(None),
@@ -895,7 +963,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
             if !token_is_valid(&token) {
                 let len = token.len();
                 let msg = if len == 0 {
-                    "Paste a 64-character hex token first.".to_string()
+                    "Paste a sync link or 64-character hex token first.".to_string()
                 } else {
                     format!("Invalid token: expected 64 hex chars (got {len}).")
                 };
@@ -909,12 +977,14 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
                 ensure_connected(&inner);
                 return true;
             }
+            let current_todos = inner.todos.get_untracked();
             ls_set(K_TOKEN, &token);
             inner.token_hex.set(token);
             inner.peer_seen.set(false);
+            inner.dirty.set(!current_todos.is_empty());
             inner.last_seen.borrow_mut().clear();
             inner.persist_seen();
-            inner.persist_todos(&inner.todos.get_untracked());
+            inner.persist_todos(&current_todos);
             inner.retry.set(0);
             inner
                 .pair_feedback
@@ -938,6 +1008,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
             inner.epoch.set(next_epoch);
             inner.seq.set(0);
             inner.peer_seen.set(false);
+            inner.dirty.set(false);
             inner.last_seen.borrow_mut().clear();
             inner.retry.set(0);
             inner.persist_todos(&inner.todos.get_untracked());

@@ -10,19 +10,17 @@ use crate::todo::{self, Filter, Todo};
 /// undo is just flipping `deleted` back and bumping the timestamp.
 #[derive(Clone, Debug)]
 struct PendingUndo {
+    gen: u64,
     ids: Vec<String>,
     label: String,
 }
 
-thread_local! {
-    static UNDO_TIMERS: std::cell::RefCell<Vec<wasm_bindgen::closure::Closure<dyn FnMut()>>> =
-        std::cell::RefCell::new(Vec::new());
-}
-
-/// Auto-dismiss the undo bar after a few seconds.
-fn schedule_undo_expiry(pending: RwSignal<Option<PendingUndo>>) {
-    let closure = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
-        pending.set(None);
+/// Auto-dismiss the undo bar after 7s, ignoring stale timers from earlier deletes.
+fn schedule_undo_expiry(pending: RwSignal<Option<PendingUndo>>, gen: u64) {
+    let closure = wasm_bindgen::closure::Closure::once_into_js(move || {
+        if pending.get_untracked().as_ref().map(|p| p.gen) == Some(gen) {
+            pending.set(None);
+        }
     });
     if let Some(win) = web_sys::window() {
         let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -30,13 +28,6 @@ fn schedule_undo_expiry(pending: RwSignal<Option<PendingUndo>>) {
             7000,
         );
     }
-    UNDO_TIMERS.with(|t| {
-        let mut t = t.borrow_mut();
-        t.push(closure);
-        if t.len() > 8 {
-            t.remove(0);
-        }
-    });
 }
 
 /// Translate the sync engine's internal status into something a person can
@@ -70,6 +61,7 @@ pub fn App() -> impl IntoView {
     let show_token = RwSignal::new(false);
     let attach_target = RwSignal::new(None::<String>);
     let pending_undo = RwSignal::new(None::<PendingUndo>);
+    let undo_gen = RwSignal::new(0_u64);
 
     let sync = use_hardened_sync(todos);
     let broadcast_add = sync.broadcast_upsert.clone();
@@ -143,42 +135,26 @@ pub fn App() -> impl IntoView {
         let tok = sync.token_hex.get_untracked();
         if let Some(win) = web_sys::window() {
             let loc = win.location();
-                let origin = loc.origin().unwrap_or_else(|_| String::new());
-                let url = format!("{origin}/#pair={tok}");
-                let clip = win.navigator().clipboard();
-                let promise = clip.write_text(&url);
-                spawn_local(async move {
-                    match wasm_bindgen_futures::JsFuture::from(promise).await {
-                        Ok(_) => {
-                            copied.set(true);
-                            sync.pair_feedback
-                                .set("Link copied — send it to your other device.".into());
-                        }
-                        Err(_) => {
-                            show_token.set(true);
-                            sync.pair_feedback
-                                .set("Clipboard blocked — copy the token under Advanced.".into());
-                        }
+            let origin = loc.origin().unwrap_or_else(|_| String::new());
+            let url = format!("{origin}/#pair={tok}");
+            let clip = win.navigator().clipboard();
+            let promise = clip.write_text(&url);
+            spawn_local(async move {
+                match wasm_bindgen_futures::JsFuture::from(promise).await {
+                    Ok(_) => {
+                        copied.set(true);
+                        sync.pair_feedback
+                            .set("Link copied — send it to your other device.".into());
                     }
-                });
-        }
-    };
-
-    // Opening a sync link pairs on its own: the token arrives in the fragment.
-    {
-        let pair_now = sync.pair_with_token.clone();
-        if let Some(win) = web_sys::window() {
-            let loc = win.location();
-                let hash = loc.hash().unwrap_or_default();
-                if hash.contains("pair=") {
-                    let tok = normalize_token_input(&hash);
-                    if token_is_valid(&tok) {
-                        (*pair_now)(tok);
-                        let _ = loc.set_hash("");
+                    Err(_) => {
+                        show_token.set(true);
+                        sync.pair_feedback
+                            .set("Clipboard blocked — copy the token under Advanced.".into());
                     }
                 }
+            });
         }
-    }
+    };
 
     // Draw the pairing QR whenever the token changes. The canvas may not be
     // mounted on the first run, so pwa.js retries briefly.
@@ -256,77 +232,77 @@ pub fn App() -> impl IntoView {
                     <details class="panel nested">
                         <summary>"Advanced"</summary>
                         <div class="panel-body">
-                <div class="sync-row">
-                    <input
-                        type=move || if show_token.get() { "text" } else { "password" }
-                        readonly=true
-                        aria-label="256-bit pairing token"
-                        prop:value=move || sync.token_hex.get()
-                        on:click=move |ev| {
-                            if let Some(t) = ev.target() {
-                                if let Ok(el) = t.dyn_into::<web_sys::HtmlInputElement>() {
-                                    el.select();
-                                }
-                            }
-                        }
-                    />
-                    <button type="button" on:click=move |_| show_token.update(|v| *v = !*v)>
-                        {move || if show_token.get() { "Hide" } else { "Show" }}
-                    </button>
-                    <button type="button" on:click=copy_token>
-                        {move || if copied.get() { "Copied" } else { "Copy Token" }}
-                    </button>
-                    <button type="button" on:click=move |_| (*unpair_fn)()>
-                        "Unlink this device"
-                    </button>
-                </div>
+                            <div class="sync-row">
+                                <input
+                                    type=move || if show_token.get() { "text" } else { "password" }
+                                    readonly=true
+                                    aria-label="256-bit pairing token"
+                                    prop:value=move || sync.token_hex.get()
+                                    on:click=move |ev| {
+                                        if let Some(t) = ev.target() {
+                                            if let Ok(el) = t.dyn_into::<web_sys::HtmlInputElement>() {
+                                                el.select();
+                                            }
+                                        }
+                                    }
+                                />
+                                <button type="button" on:click=move |_| show_token.update(|v| *v = !*v)>
+                                    {move || if show_token.get() { "Hide" } else { "Show" }}
+                                </button>
+                                <button type="button" on:click=copy_token>
+                                    {move || if copied.get() { "Copied" } else { "Copy Token" }}
+                                </button>
+                                <button type="button" on:click=move |_| (*unpair_fn)()>
+                                    "Unlink this device"
+                                </button>
+                            </div>
                         </div>
                     </details>
-                <div class="sync-row">
-                    <input
-                        type="text"
-                        placeholder="Paste the link from your other device"
-                        prop:value=move || pair_input.get()
-                        on:input=move |ev| {
-                            let val = event_target_value(&ev);
-                            let norm = normalize_token_input(&val);
-                            if token_is_valid(&norm) {
-                                if (*pair_fn_input)(norm) {
-                                    pair_input.set(String::new());
+                    <div class="sync-row">
+                        <input
+                            type="text"
+                            placeholder="Paste the link from your other device"
+                            prop:value=move || pair_input.get()
+                            on:input=move |ev| {
+                                let val = event_target_value(&ev);
+                                let norm = normalize_token_input(&val);
+                                if token_is_valid(&norm) {
+                                    if (*pair_fn_input)(norm) {
+                                        pair_input.set(String::new());
+                                    }
+                                } else {
+                                    pair_input.set(val);
                                 }
-                            } else {
-                                pair_input.set(val);
                             }
-                        }
-                        on:keydown=move |ev: ev::KeyboardEvent| {
-                            if ev.key() == "Enter" {
+                            on:keydown=move |ev: ev::KeyboardEvent| {
+                                if ev.key() == "Enter" {
+                                    let val = pair_input.get_untracked();
+                                    if (*pair_fn_enter)(val) {
+                                        pair_input.set(String::new());
+                                    }
+                                }
+                            }
+                        />
+                        <button
+                            type="button"
+                            on:click=move |_| {
                                 let val = pair_input.get_untracked();
-                                if (*pair_fn_enter)(val) {
+                                if (*pair_fn)(val) {
                                     pair_input.set(String::new());
                                 }
                             }
+                        >
+                            "Link device"
+                        </button>
+                    </div>
+                    {move || {
+                        let fb = sync.pair_feedback.get();
+                        if fb.is_empty() {
+                            None
+                        } else {
+                            Some(view! { <p class="subtitle">{fb}</p> })
                         }
-                    />
-                    <button
-                        type="button"
-                        on:click=move |_| {
-                            let val = pair_input.get_untracked();
-                            if (*pair_fn)(val) {
-                                pair_input.set(String::new());
-                            }
-                        }
-                    >
-                        "Link device"
-                    </button>
-                </div>
-                {move || {
-                    let fb = sync.pair_feedback.get();
-                    if fb.is_empty() {
-                        None
-                    } else {
-                        Some(view! { <p class="subtitle">{fb}</p> })
-                    }
-                }}
+                    }}
                 </div>
             </details>
 
@@ -382,52 +358,46 @@ pub fn App() -> impl IntoView {
                 }}
                 <For
                     each=move || visible.get()
-                    key=|item| (item.id.clone(), item.completed, item.updated_at.to_bits())
+                    key=|item| item.id.clone()
                     children=move |item| {
+                        let id_completed = item.id.clone();
+                        let id_checked = item.id.clone();
+                        let id_text = item.id.clone();
+                        let id_chips = item.id.clone();
                         let id_attach = item.id.clone();
                         let id_toggle = item.id.clone();
                         let id_delete = item.id.clone();
-                        let chips = item
-                            .attachments
-                            .iter()
-                            .map(|a| {
-                                let data = a.data.clone();
-                                let mime = a.mime.clone();
-                                let name = a.name.clone();
-                                let label: String = if a.name.chars().count() > 18 {
-                                    a.name.chars().take(18).collect::<String>() + "…"
-                                } else {
-                                    a.name.clone()
-                                };
-                                let title = format!("{} — {}", name, mime);
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="chip"
-                                        title=title
-                                        on:click=move |_| {
-                                            todo::preview_attachment(&data, &mime, &name);
-                                        }
-                                    >
-                                        {label}
-                                    </button>
-                                }
-                            })
-                            .collect_view();
                         let toggle_broadcast = broadcast_toggle.clone();
                         let delete_broadcast = broadcast_delete.clone();
+
+                        let is_completed = move || {
+                            todos
+                                .get()
+                                .iter()
+                                .find(|t| t.id == id_completed)
+                                .map(|t| t.completed)
+                                .unwrap_or(false)
+                        };
+
                         view! {
-                            <li class:completed=item.completed>
+                            <li class:completed=is_completed>
                                 <label>
                                     <input
                                         type="checkbox"
-                                        prop:checked=item.completed
+                                        prop:checked=move || {
+                                            todos
+                                                .get()
+                                                .iter()
+                                                .find(|t| t.id == id_checked)
+                                                .map(|t| t.completed)
+                                                .unwrap_or(false)
+                                        }
                                         on:change=move |ev| {
                                             let checked = ev
                                                 .target()
                                                 .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
                                                 .map(|el| el.checked())
-                                                .unwrap_or(!item.completed);
+                                                .unwrap_or(false);
                                             let ts = now_ms();
                                             let mut changed_item = None;
                                             todos.update(|list| {
@@ -442,9 +412,50 @@ pub fn App() -> impl IntoView {
                                             }
                                         }
                                     />
-                                    <span>{item.text}</span>
+                                    <span>
+                                        {move || {
+                                            todos
+                                                .get()
+                                                .iter()
+                                                .find(|t| t.id == id_text)
+                                                .map(|t| t.text.clone())
+                                                .unwrap_or_default()
+                                        }}
+                                    </span>
                                 </label>
-                                {chips}
+                                {move || {
+                                    let atts = todos
+                                        .get()
+                                        .iter()
+                                        .find(|t| t.id == id_chips)
+                                        .map(|t| t.attachments.clone())
+                                        .unwrap_or_default();
+                                    atts.into_iter()
+                                        .map(|a| {
+                                            let data = a.data.clone();
+                                            let mime = a.mime.clone();
+                                            let name = a.name.clone();
+                                            let label: String = if a.name.chars().count() > 18 {
+                                                a.name.chars().take(18).collect::<String>() + "…"
+                                            } else {
+                                                a.name.clone()
+                                            };
+                                            let title = format!("{} — {}", name, mime);
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="chip"
+                                                    title=title
+                                                    on:click=move |_| {
+                                                        todo::preview_attachment(&data, &mime, &name);
+                                                    }
+                                                >
+                                                    {label}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()
+                                }}
                                 <button
                                     type="button"
                                     class="attach-btn"
@@ -468,14 +479,14 @@ pub fn App() -> impl IntoView {
                                             }
                                         });
                                         if !tombstones.is_empty() {
-                                            pending_undo
-                                                .set(
-                                                    Some(PendingUndo {
-                                                        ids: tombstones.iter().map(|t| t.id.clone()).collect(),
-                                                        label: "Task deleted".to_string(),
-                                                    }),
-                                                );
-                                            schedule_undo_expiry(pending_undo);
+                                            let next_gen = undo_gen.get_untracked().wrapping_add(1);
+                                            undo_gen.set(next_gen);
+                                            pending_undo.set(Some(PendingUndo {
+                                                gen: next_gen,
+                                                ids: tombstones.iter().map(|t| t.id.clone()).collect(),
+                                                label: "Task deleted".to_string(),
+                                            }));
+                                            schedule_undo_expiry(pending_undo, next_gen);
                                             (*delete_broadcast)(tombstones);
                                         }
                                     }
@@ -507,18 +518,18 @@ pub fn App() -> impl IntoView {
                         });
                         if !cleared.is_empty() {
                             let n = cleared.len();
-                            pending_undo
-                                .set(
-                                    Some(PendingUndo {
-                                        ids: cleared.iter().map(|t| t.id.clone()).collect(),
-                                        label: if n == 1 {
-                                            "1 task cleared".to_string()
-                                        } else {
-                                            format!("{n} tasks cleared")
-                                        },
-                                    }),
-                                );
-                            schedule_undo_expiry(pending_undo);
+                            let next_gen = undo_gen.get_untracked().wrapping_add(1);
+                            undo_gen.set(next_gen);
+                            pending_undo.set(Some(PendingUndo {
+                                gen: next_gen,
+                                ids: cleared.iter().map(|t| t.id.clone()).collect(),
+                                label: if n == 1 {
+                                    "1 task cleared".to_string()
+                                } else {
+                                    format!("{n} tasks cleared")
+                                },
+                            }));
+                            schedule_undo_expiry(pending_undo, next_gen);
                             (*broadcast_clear)(cleared);
                         }
                     }

@@ -8,12 +8,13 @@
  *   - everything else: network, then cache
  */
 
-const VERSION = "rust-todo-v2";
+const VERSION = "rust-todo-v3";
 const SHELL = [
   "/",
   "/index.html",
   "/manifest.webmanifest",
   "/pwa.js",
+  "/qrcode.js",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
 ];

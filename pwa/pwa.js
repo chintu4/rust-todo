@@ -25,27 +25,46 @@ document.addEventListener("securitypolicyviolation", function (e) {
   );
 });
 
-// In-page preview: turn a base64 attachment into a Blob URL and open it. The
-// browser renders images, PDF, video, audio and text natively; anything else
-// downloads instead of showing a broken tab.
+// In-page preview: turn a base64 attachment into a Blob URL and open it.
+// Active content types (HTML, SVG, XML, JS) are never opened inline in the
+// app origin so an attachment cannot execute scripts with localStorage access.
 window.rustTodoPreview = function (b64, mime, name) {
   try {
+    var rawMime = String(mime || "application/octet-stream").toLowerCase().trim();
+    var baseMime = rawMime.split(";")[0].trim();
+
+    var isUnsafeActive =
+      baseMime === "text/html" ||
+      baseMime === "application/xhtml+xml" ||
+      baseMime === "image/svg+xml" ||
+      baseMime === "application/xml" ||
+      baseMime === "text/xml" ||
+      baseMime === "application/javascript" ||
+      baseMime === "text/javascript";
+
+    var safeMime = isUnsafeActive
+      ? "application/octet-stream"
+      : /^text\//.test(baseMime)
+        ? "text/plain;charset=utf-8"
+        : baseMime || "application/octet-stream";
+
     var bin = atob(b64);
     var bytes = new Uint8Array(bin.length);
     for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    var blob = new Blob([bytes], { type: mime || "application/octet-stream" });
+    var blob = new Blob([bytes], { type: safeMime });
     var url = URL.createObjectURL(blob);
 
     var previewable =
-      /^image\//.test(mime) ||
-      /^video\//.test(mime) ||
-      /^audio\//.test(mime) ||
-      /^text\//.test(mime) ||
-      mime === "application/pdf" ||
-      mime === "application/json";
+      !isUnsafeActive &&
+      (/^image\/(png|jpeg|jpg|gif|webp|avif|bmp|ico)$/.test(baseMime) ||
+        /^video\//.test(baseMime) ||
+        /^audio\//.test(baseMime) ||
+        /^text\//.test(baseMime) ||
+        baseMime === "application/pdf" ||
+        baseMime === "application/json");
 
     if (previewable) {
-      var win = window.open(url, "_blank");
+      var win = window.open(url, "_blank", "noopener,noreferrer");
       if (!win) {
         var a = document.createElement("a");
         a.href = url;
