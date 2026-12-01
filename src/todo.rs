@@ -19,7 +19,9 @@ pub struct Attachment {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Todo {
-    pub id: u32,
+    /// Collision-resistant 64-bit random ID (16 hex chars) so concurrent offline
+    /// edits across devices never collide during LWW merge.
+    pub id: String,
     pub text: String,
     pub completed: bool,
     /// Tombstone. Deleted items stay in the list so the deletion can be
@@ -34,9 +36,9 @@ pub struct Todo {
 }
 
 impl Todo {
-    pub fn new(id: u32, text: impl Into<String>, updated_at: f64) -> Self {
+    pub fn new(id: impl Into<String>, text: impl Into<String>, updated_at: f64) -> Self {
         Self {
-            id,
+            id: id.into(),
             text: text.into(),
             completed: false,
             deleted: false,
@@ -76,10 +78,21 @@ impl Filter {
     }
 }
 
-/// Next free id. Ids are only used as keys in the UI, so reusing the
-/// highest id after a delete is fine.
-pub fn next_id(todos: &[Todo]) -> u32 {
-    todos.iter().map(|t| t.id).max().unwrap_or(0) + 1
+/// Generates a collision-free 64-bit random hex ID using Web Crypto CSPRNG.
+pub fn new_id() -> String {
+    let mut buf = [0u8; 8];
+    if let Some(win) = window() {
+        if let Ok(crypto) = win.crypto() {
+            let _ = crypto.get_random_values_with_u8_array(&mut buf);
+        }
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for b in buf {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 // ------------------------------------------------------------------- base64
@@ -154,7 +167,8 @@ fn storage() -> Option<web_sys::Storage> {
     window().and_then(|w| w.local_storage().ok().flatten())
 }
 
-pub fn load() -> Vec<Todo> {
+/// Legacy plaintext loader (used only for one-time migration to encrypted storage).
+pub fn load_legacy() -> Vec<Todo> {
     let Some(store) = storage() else {
         return Vec::new();
     };
@@ -164,11 +178,8 @@ pub fn load() -> Vec<Todo> {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-pub fn save(todos: &[Todo]) {
-    let Some(store) = storage() else {
-        return;
-    };
-    if let Ok(raw) = serde_json::to_string(todos) {
-        let _ = store.set_item(STORAGE_KEY, &raw);
+pub fn clear_legacy() {
+    if let Some(store) = storage() {
+        let _ = store.remove_item(STORAGE_KEY);
     }
 }

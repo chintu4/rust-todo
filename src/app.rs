@@ -8,12 +8,12 @@ use crate::todo::{self, Filter, Todo};
 
 #[component]
 pub fn App() -> impl IntoView {
-    let todos = RwSignal::new(todo::load());
+    let todos = RwSignal::new(Vec::<Todo>::new());
     let filter = RwSignal::new(Filter::All);
     let draft = RwSignal::new(String::new());
     let pair_input = RwSignal::new(String::new());
     let copied = RwSignal::new(false);
-    let attach_target = RwSignal::new(None::<u32>);
+    let attach_target = RwSignal::new(None::<String>);
 
     let sync = use_hardened_sync(todos);
     let broadcast_add = sync.broadcast_upsert.clone();
@@ -24,7 +24,7 @@ pub fn App() -> impl IntoView {
     let unpair_fn = sync.unpair_and_reset.clone();
 
     // One hidden file input serves every row; the row button sets the target.
-    let open_picker = move |id: u32| {
+    let open_picker = move |id: String| {
         attach_target.set(Some(id));
         if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
             if let Some(el) = doc.get_element_by_id("file-input") {
@@ -38,23 +38,22 @@ pub fn App() -> impl IntoView {
     let add: std::rc::Rc<dyn Fn()> = {
         let broadcast_add = broadcast_add.clone();
         std::rc::Rc::new(move || {
-        let text = draft.get().trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        let ts = now_ms();
-        let mut created = None;
-        todos.update(|list| {
-            let id = todo::next_id(list);
-            let item = Todo::new(id, text, ts);
-            created = Some(item.clone());
-            list.push(item);
-            todo::save(list);
-        });
-        draft.set(String::new());
-        if let Some(item) = created {
-            (*broadcast_add)(vec![item]);
-        }
+            let text = draft.get().trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            let ts = now_ms();
+            let mut created = None;
+            todos.update(|list| {
+                let id = todo::new_id();
+                let item = Todo::new(id, text, ts);
+                created = Some(item.clone());
+                list.push(item);
+            });
+            draft.set(String::new());
+            if let Some(item) = created {
+                (*broadcast_add)(vec![item]);
+            }
         })
     };
 
@@ -172,14 +171,16 @@ pub fn App() -> impl IntoView {
             <ul class="todos">
                 <For
                     each=move || visible.get()
-                    key=|item| (item.id, item.completed, item.updated_at.to_bits())
+                    key=|item| (item.id.clone(), item.completed, item.updated_at.to_bits())
                     children=move |item| {
-                        let id = item.id;
+                        let id_attach = item.id.clone();
+                        let id_toggle = item.id.clone();
+                        let id_delete = item.id.clone();
                         let chips = item
                             .attachments
                             .iter()
                             .map(|a| {
-                                let href = format!("data:{};base64,{}", a.mime, a.data);
+                                let href = format!("data:application/octet-stream;base64,{}", a.data);
                                 let name = a.name.clone();
                                 let label: String = if a.name.chars().count() > 18 {
                                     a.name.chars().take(18).collect::<String>() + "…"
@@ -208,11 +209,10 @@ pub fn App() -> impl IntoView {
                                             let ts = now_ms();
                                             let mut changed_item = None;
                                             todos.update(|list| {
-                                                if let Some(t) = list.iter_mut().find(|t| t.id == id) {
+                                                if let Some(t) = list.iter_mut().find(|t| t.id == id_toggle) {
                                                     t.completed = checked;
                                                     t.updated_at = ts;
                                                     changed_item = Some(t.clone());
-                                                    todo::save(list);
                                                 }
                                             });
                                             if let Some(up) = changed_item {
@@ -227,7 +227,7 @@ pub fn App() -> impl IntoView {
                                     type="button"
                                     class="attach-btn"
                                     title="Attach a file"
-                                    on:click=move |_| open_picker(id)
+                                    on:click=move |_| open_picker(id_attach.clone())
                                 >
                                     "📎"
                                 </button>
@@ -239,11 +239,10 @@ pub fn App() -> impl IntoView {
                                         let ts = now_ms();
                                         let mut tombstones = Vec::new();
                                         todos.update(|list| {
-                                            if let Some(t) = list.iter_mut().find(|t| t.id == id) {
+                                            if let Some(t) = list.iter_mut().find(|t| t.id == id_delete) {
                                                 t.deleted = true;
                                                 t.updated_at = ts;
                                                 tombstones.push(t.clone());
-                                                todo::save(list);
                                             }
                                         });
                                         if !tombstones.is_empty() {
@@ -275,7 +274,6 @@ pub fn App() -> impl IntoView {
                                     cleared.push(t.clone());
                                 }
                             }
-                            todo::save(list);
                         });
                         if !cleared.is_empty() {
                             (*broadcast_clear)(cleared);
@@ -324,12 +322,11 @@ pub fn App() -> impl IntoView {
                         };
                         let mut updated = None;
                         todos_sig.update(|list| {
-                            if let Some(id) = target {
-                                if let Some(t) = list.iter_mut().find(|t| t.id == id) {
+                            if let Some(ref id) = target {
+                                if let Some(t) = list.iter_mut().find(|t| t.id == *id) {
                                     t.attachments.push(att);
                                     t.updated_at = now_ms();
                                     updated = Some(t.clone());
-                                    todo::save(list);
                                 }
                             }
                         });

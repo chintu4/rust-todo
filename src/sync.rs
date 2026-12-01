@@ -1,20 +1,12 @@
-//! End-to-end encrypted sync over a public MQTT broker.
+//! End-to-end encrypted sync over a public MQTT broker with encrypted
+//! local persistence, broker failover, and generation-guarded auto-reconnect.
 //!
-//! Threat model, stated plainly:
-//!   - the broker sees a hashed room name, ciphertext, your IP and timing
-//!   - it never sees a todo, the token, or any key material
-//!   - a device that learns the token can read the room; rotate to revoke
-//!
-//! Crypto: HKDF-SHA256 derives a 32-byte room id and a 32-byte AES-256-GCM
-//! key from the pairing token, with a fixed domain-separating salt. Every
-//! message binds room | epoch | sender | seq as AES-GCM additional data, so a
-//! captured frame cannot be replayed into another context, and a per-sender
-//! monotonic sequence number rejects replays outright.
-//!
-//! Transport: MQTT 3.1.1 over WebSocket, implemented here because there is no
-//! WASM MQTT client worth the dependency. Publish uses the retain flag, so the
-//! broker itself stores the last state — which is what lets a device that was
-//! asleep catch up without a backend of ours.
+//! Threat model:
+//!   - Public brokers see a 256-bit HKDF-derived room topic, ciphertext, IP,
+//!     and packet timing/length. They never see todos, attachments, or tokens.
+//!   - Messages use non-retained MQTT PUBLISH (QoS 0) so no ciphertext rests
+//!     on public broker storage; peers converge via encrypted SyncReq/State.
+//!   - Local storage is encrypted at rest with an HKDF-derived storage key.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -32,29 +24,27 @@ use web_sys::{BinaryType, WebSocket};
 
 use crate::todo::{self, Todo};
 
-const BROKER: &str = "wss://broker.emqx.io:8084/mqtt";
+const BROKERS: &[&str] = &[
+    "wss://broker.emqx.io:8084/mqtt",
+    "wss://broker.hivemq.com:8884/mqtt",
+];
 const SALT: &[u8] = b"rust-todo-v2";
-const TOPIC_PREFIX: &str = "rust-todo/v1/";
+const TOPIC_PREFIX: &str = "rust-todo/v2/";
 const K_TOKEN: &str = "rust-todo.v2.token";
 const K_EPOCH: &str = "rust-todo.v2.epoch";
 const K_SEQ: &str = "rust-todo.v2.seq";
 const K_NODE: &str = "rust-todo.v2.node";
 const K_SEEN: &str = "rust-todo.v2.seen";
+const K_ENC_TODOS: &str = "rust-todo.v2.todos.enc";
 const MAX_TODOS: usize = 2000;
-
-thread_local! {
-    static KEEPALIVE: RefCell<Vec<Closure<dyn FnMut(web_sys::Event)>>> =
-        RefCell::new(Vec::new());
-    static TIMERS: RefCell<Vec<Closure<dyn FnMut()>>> = RefCell::new(Vec::new());
-}
+const TOMBSTONE_TTL_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
 
 pub fn now_ms() -> f64 {
     js_sys::Date::now()
 }
 
 fn storage() -> Option<web_sys::Storage> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok().flatten())
+    web_sys::window().and_then(|w| w.local_storage().ok().flatten())
 }
 
 fn ls_get(key: &str) -> Option<String> {
@@ -121,15 +111,87 @@ fn token_is_valid(token: &str) -> bool {
     token.len() == 64 && hex_decode(token).is_some()
 }
 
-/// HKDF: one 32-byte room id, one 32-byte AES key.
-fn derive(token_hex: &str) -> Option<([u8; 32], String)> {
+struct DerivedKeys {
+    room_hex: String,
+    net_key: [u8; 32],
+    storage_key: [u8; 32],
+}
+
+/// HKDF-SHA256: separate 256-bit keys for room id, wire encryption, and local storage.
+fn derive(token_hex: &str) -> Option<DerivedKeys> {
     let ikm = hex_decode(token_hex)?;
     let hk = Hkdf::<Sha256>::new(Some(SALT), &ikm);
     let mut room = [0u8; 32];
     hk.expand(b"room-v2", &mut room).ok()?;
-    let mut key = [0u8; 32];
-    hk.expand(b"enc-v2", &mut key).ok()?;
-    Some((key, hex_encode(&room)))
+    let mut net_key = [0u8; 32];
+    hk.expand(b"enc-v2", &mut net_key).ok()?;
+    let mut storage_key = [0u8; 32];
+    hk.expand(b"local-storage-v2", &mut storage_key).ok()?;
+    Some(DerivedKeys {
+        room_hex: hex_encode(&room),
+        net_key,
+        storage_key,
+    })
+}
+
+fn save_encrypted_todos(token_hex: &str, todos: &[Todo]) {
+    let Some(keys) = derive(token_hex) else {
+        return;
+    };
+    let Ok(plain) = serde_json::to_vec(todos) else {
+        return;
+    };
+    let iv = random_bytes(12);
+    let Ok(cipher) = Aes256Gcm::new_from_slice(&keys.storage_key) else {
+        return;
+    };
+    let Ok(ct) = cipher.encrypt(
+        Nonce::from_slice(&iv),
+        Payload {
+            msg: &plain,
+            aad: b"rust-todo.local.v2",
+        },
+    ) else {
+        return;
+    };
+    let mut blob = iv;
+    blob.extend_from_slice(&ct);
+    ls_set(K_ENC_TODOS, &hex_encode(&blob));
+}
+
+fn load_encrypted_todos(token_hex: &str) -> Vec<Todo> {
+    if let Some(raw_hex) = ls_get(K_ENC_TODOS) {
+        if let (Some(keys), Some(blob)) = (derive(token_hex), hex_decode(&raw_hex)) {
+            if blob.len() > 12 {
+                if let Ok(cipher) = Aes256Gcm::new_from_slice(&keys.storage_key) {
+                    if let Ok(plain) = cipher.decrypt(
+                        Nonce::from_slice(&blob[..12]),
+                        Payload {
+                            msg: &blob[12..],
+                            aad: b"rust-todo.local.v2",
+                        },
+                    ) {
+                        if let Ok(list) = serde_json::from_slice::<Vec<Todo>>(&plain) {
+                            return list;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Migrate legacy cleartext todos if present, then erase cleartext key.
+    let legacy = todo::load_legacy();
+    if !legacy.is_empty() {
+        save_encrypted_todos(token_hex, &legacy);
+        todo::clear_legacy();
+    }
+    legacy
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum SyncPayload {
+    SyncReq,
+    State(Vec<Todo>),
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -146,6 +208,13 @@ struct Wire {
     c: String,
 }
 
+struct SocketClosures {
+    _onopen: Closure<dyn FnMut()>,
+    _onmessage: Closure<dyn FnMut(web_sys::MessageEvent)>,
+    _onclose: Closure<dyn FnMut()>,
+    _onerror: Closure<dyn FnMut()>,
+}
+
 struct Inner {
     todos: RwSignal<Vec<Todo>>,
     token_hex: RwSignal<String>,
@@ -154,18 +223,25 @@ struct Inner {
     seq: Cell<u64>,
     sender: String,
     ws: RefCell<Option<WebSocket>>,
+    closures: RefCell<Option<SocketClosures>>,
     last_seen: RefCell<HashMap<String, u64>>,
     retry: Cell<u32>,
+    broker_idx: Cell<usize>,
+    generation: Cell<u64>,
+    reconnect_pending: Cell<bool>,
+    dirty: Cell<bool>,
+    _vis_cb: RefCell<Option<Closure<dyn FnMut(web_sys::Event)>>>,
+    _online_cb: RefCell<Option<Closure<dyn FnMut(web_sys::Event)>>>,
+    _ping_cb: RefCell<Option<Closure<dyn FnMut()>>>,
 }
 
 impl Inner {
-    fn room_and_key(&self) -> Option<([u8; 32], String)> {
+    fn keys(&self) -> Option<DerivedKeys> {
         derive(&self.token_hex.get_untracked())
     }
 
     fn topic(&self) -> Option<String> {
-        self.room_and_key()
-            .map(|(_, room)| format!("{TOPIC_PREFIX}{room}"))
+        self.keys().map(|k| format!("{TOPIC_PREFIX}{}", k.room_hex))
     }
 
     fn next_seq(&self) -> u64 {
@@ -180,28 +256,20 @@ impl Inner {
             ls_set(K_SEEN, &json);
         }
     }
+
+    fn persist_todos(&self, list: &[Todo]) {
+        save_encrypted_todos(&self.token_hex.get_untracked(), list);
+    }
 }
 
-fn keepalive(cb: impl FnMut(web_sys::Event) + 'static) {
-    let closure = Closure::<dyn FnMut(web_sys::Event)>::new(cb);
-    KEEPALIVE.with(|k| k.borrow_mut().push(closure));
-}
-
-fn after(ms: i32, cb: impl FnMut() + 'static) {
-    let closure = Closure::<dyn FnMut()>::new(cb);
+fn schedule_after(ms: i32, cb: impl FnOnce() + 'static) {
+    let closure = Closure::once_into_js(cb);
     if let Some(win) = web_sys::window() {
         let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
             closure.as_ref().unchecked_ref(),
             ms,
         );
     }
-    TIMERS.with(|t| {
-        let mut t = t.borrow_mut();
-        t.push(closure);
-        if t.len() > 32 {
-            t.remove(0);
-        }
-    });
 }
 
 // ---------------------------------------------------------------- MQTT 3.1.1
@@ -253,7 +321,7 @@ fn mqtt_connect(client_id: &str) -> Vec<u8> {
     push_str(&mut body, "MQTT");
     body.push(0x04); // protocol level 3.1.1
     body.push(0x02); // clean session
-    body.extend_from_slice(&60u16.to_be_bytes()); // keepalive
+    body.extend_from_slice(&45u16.to_be_bytes()); // keepalive
     body.extend_from_slice(&payload);
 
     let mut pkt = vec![0x10];
@@ -274,12 +342,13 @@ fn mqtt_subscribe(topic: &str, packet_id: u16) -> Vec<u8> {
     pkt
 }
 
-fn mqtt_publish(topic: &str, payload: &[u8], retain: bool) -> Vec<u8> {
+fn mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
     push_str(&mut body, topic);
     body.extend_from_slice(payload);
 
-    let mut pkt = vec![if retain { 0x31 } else { 0x30 }];
+    // Non-retained QoS 0 (0x30): public broker never stores ciphertext at rest.
+    let mut pkt = vec![0x30];
     pkt.extend_from_slice(&encode_len(body.len()));
     pkt.extend_from_slice(&body);
     pkt
@@ -289,7 +358,6 @@ fn mqtt_ping() -> Vec<u8> {
     vec![0xc0, 0x00]
 }
 
-/// Returns (topic, payload) for an incoming PUBLISH, else None.
 fn parse_publish(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
     let header = *bytes.first()?;
     if header & 0xf0 != 0x30 {
@@ -306,7 +374,7 @@ fn parse_publish(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
     let topic = String::from_utf8(body.get(p..p + topic_len)?.to_vec()).ok()?;
     p += topic_len;
     if qos > 0 {
-        p += 2; // packet id
+        p += 2;
     }
     let payload = body.get(p..)?.to_vec();
     Some((topic, payload))
@@ -314,7 +382,7 @@ fn parse_publish(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
 
 // ------------------------------------------------------------------ plumbing
 
-fn send(inner: &Rc<Inner>, bytes: &[u8]) -> bool {
+fn send_raw(inner: &Rc<Inner>, bytes: &[u8]) -> bool {
     let ws_ref = inner.ws.borrow();
     let Some(ws) = ws_ref.as_ref() else {
         return false;
@@ -326,26 +394,22 @@ fn send(inner: &Rc<Inner>, bytes: &[u8]) -> bool {
     ws.send_with_array_buffer(&arr.buffer()).is_ok()
 }
 
-fn publish_state(inner: &Rc<Inner>) {
-    let Some((key, room)) = inner.room_and_key() else {
-        return;
+fn send_encrypted(inner: &Rc<Inner>, msg: &SyncPayload) -> bool {
+    let Some(keys) = inner.keys() else {
+        return false;
     };
-    let Some(topic) = inner.topic() else {
-        return;
-    };
-
-    let items = inner.todos.get_untracked();
-    let Ok(plain) = serde_json::to_vec(&items) else {
-        return;
+    let topic = format!("{TOPIC_PREFIX}{}", keys.room_hex);
+    let Ok(plain) = serde_json::to_vec(msg) else {
+        return false;
     };
 
     let iv = random_bytes(12);
     let seq = inner.next_seq();
     let epoch = inner.epoch.get_untracked();
-    let aad = format!("{room}|{epoch}|{}|{seq}", inner.sender);
+    let aad = format!("{}|{epoch}|{}|{seq}", keys.room_hex, inner.sender);
 
-    let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
-        return;
+    let Ok(cipher) = Aes256Gcm::new_from_slice(&keys.net_key) else {
+        return false;
     };
     let Ok(ct) = cipher.encrypt(
         Nonce::from_slice(&iv),
@@ -355,7 +419,7 @@ fn publish_state(inner: &Rc<Inner>) {
         },
     ) else {
         inner.status.set("encrypt failed".into());
-        return;
+        return false;
     };
 
     let wire = Wire {
@@ -366,13 +430,21 @@ fn publish_state(inner: &Rc<Inner>) {
         c: hex_encode(&ct),
     };
     let Ok(json) = serde_json::to_vec(&wire) else {
-        return;
+        return false;
     };
 
-    if send(inner, &mqtt_publish(&topic, &json, true)) {
-        inner.status.set("synced".into());
+    send_raw(inner, &mqtt_publish(&topic, &json))
+}
+
+fn publish_state(inner: &Rc<Inner>) {
+    let items = inner.todos.get_untracked();
+    inner.persist_todos(&items);
+    if send_encrypted(inner, &SyncPayload::State(items)) {
+        inner.dirty.set(false);
+        inner.status.set("synced (E2EE)".into());
     } else {
-        inner.status.set("offline — queued locally".into());
+        inner.dirty.set(true);
+        inner.status.set("offline — saved encrypted locally".into());
     }
 }
 
@@ -381,10 +453,35 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
         return;
     };
     if wire.s == inner.sender {
-        return; // our own retained echo
+        return;
     }
 
-    // Replay protection: strictly increasing per sender.
+    let Some(keys) = inner.keys() else {
+        return;
+    };
+    let (Some(iv), Some(ct)) = (hex_decode(&wire.n), hex_decode(&wire.c)) else {
+        return;
+    };
+    if iv.len() != 12 {
+        return;
+    }
+
+    let aad = format!("{}|{}|{}|{}", keys.room_hex, wire.e, wire.s, wire.q);
+    let Ok(cipher) = Aes256Gcm::new_from_slice(&keys.net_key) else {
+        return;
+    };
+    let Ok(plain) = cipher.decrypt(
+        Nonce::from_slice(&iv),
+        Payload {
+            msg: &ct,
+            aad: aad.as_bytes(),
+        },
+    ) else {
+        return;
+    };
+
+    // Replay check only after AEAD authentication succeeds so unauthenticated
+    // noise packets on a public topic cannot poison sequence counters.
     {
         let mut seen = inner.last_seen.borrow_mut();
         let last = seen.get(&wire.s).copied().unwrap_or(0);
@@ -395,60 +492,68 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
     }
     inner.persist_seen();
 
-    let Some((key, room)) = inner.room_and_key() else {
-        return;
-    };
-    let (Some(iv), Some(ct)) = (hex_decode(&wire.n), hex_decode(&wire.c)) else {
-        return;
-    };
-    if iv.len() != 12 {
-        return;
-    }
-
-    let aad = format!("{room}|{}|{}|{}", wire.e, wire.s, wire.q);
-    let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
-        return;
-    };
-    let Ok(plain) = cipher.decrypt(
-        Nonce::from_slice(&iv),
-        Payload {
-            msg: &ct,
-            aad: aad.as_bytes(),
-        },
-    ) else {
-        return; // wrong key or tampered frame: drop it
-    };
-
-    let Ok(incoming) = serde_json::from_slice::<Vec<Todo>>(&plain) else {
+    let Ok(sync_msg) = serde_json::from_slice::<SyncPayload>(&plain) else {
         return;
     };
 
-    inner.todos.update(|list| {
-        for item in incoming {
-            match list.iter_mut().find(|t| t.id == item.id) {
-                Some(existing) => {
-                    if item.updated_at > existing.updated_at {
-                        *existing = item;
+    match sync_msg {
+        SyncPayload::SyncReq => {
+            let items = inner.todos.get_untracked();
+            if !items.is_empty() {
+                let _ = send_encrypted(inner, &SyncPayload::State(items));
+            }
+            inner.status.set("synced (E2EE)".into());
+        }
+        SyncPayload::State(incoming) => {
+            let cutoff = now_ms() - TOMBSTONE_TTL_MS;
+            inner.todos.update(|list| {
+                for item in incoming {
+                    match list.iter_mut().find(|t| t.id == item.id) {
+                        Some(existing) => {
+                            if item.updated_at > existing.updated_at {
+                                *existing = item;
+                            }
+                        }
+                        None => list.push(item),
                     }
                 }
-                None => list.push(item),
-            }
+                list.retain(|t| !(t.deleted && t.updated_at < cutoff));
+                if list.len() > MAX_TODOS {
+                    list.sort_by(|a, b| {
+                        b.updated_at
+                            .partial_cmp(&a.updated_at)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    list.truncate(MAX_TODOS);
+                }
+                inner.persist_todos(list);
+            });
+            inner.status.set("synced (E2EE)".into());
         }
-        if list.len() > MAX_TODOS {
-            list.sort_by(|a, b| b.updated_at.partial_cmp(&a.updated_at).unwrap_or(std::cmp::Ordering::Equal));
-            list.truncate(MAX_TODOS);
-        }
-        todo::save(list);
-    });
-    inner.status.set("synced".into());
+    }
 }
 
 fn schedule_reconnect(inner: Rc<Inner>) {
+    if inner.reconnect_pending.replace(true) {
+        return;
+    }
     let attempt = inner.retry.get().saturating_add(1);
     inner.retry.set(attempt);
-    let delay = std::cmp::min(30_000i32, 500 * (1 << attempt.min(6)));
-    inner.status.set(format!("reconnecting in {}s", delay / 1000));
-    after(delay, move || connect(inner.clone()));
+    if attempt > 1 {
+        let next_broker = (inner.broker_idx.get() + 1) % BROKERS.len();
+        inner.broker_idx.set(next_broker);
+    }
+    let delay = std::cmp::min(20_000i32, 400 * (1 << attempt.min(5)));
+    inner
+        .status
+        .set(format!("reconnecting in {:.1}s", (delay as f64) / 1000.0));
+    let gen = inner.generation.get();
+    schedule_after(delay, move || {
+        inner.reconnect_pending.set(false);
+        if inner.generation.get() == gen {
+            connect(inner);
+        }
+    });
 }
 
 fn connect(inner: Rc<Inner>) {
@@ -457,7 +562,10 @@ fn connect(inner: Rc<Inner>) {
         return;
     };
 
-    // Drop any previous socket first.
+    let gen = inner.generation.get().wrapping_add(1);
+    inner.generation.set(gen);
+    inner.reconnect_pending.set(false);
+
     if let Some(old) = inner.ws.borrow_mut().take() {
         old.set_onopen(None);
         old.set_onmessage(None);
@@ -465,91 +573,139 @@ fn connect(inner: Rc<Inner>) {
         old.set_onerror(None);
         let _ = old.close();
     }
+    *inner.closures.borrow_mut() = None;
 
-    let ws = match WebSocket::new_with_str(BROKER, "mqtt") {
+    let broker = BROKERS[inner.broker_idx.get() % BROKERS.len()];
+    let ws = match WebSocket::new_with_str(broker, "mqtt") {
         Ok(ws) => ws,
         Err(_) => {
-            inner.status.set("cannot open socket".into());
+            inner.status.set("socket blocked".into());
+            schedule_reconnect(inner);
             return;
         }
     };
     ws.set_binary_type(BinaryType::Arraybuffer);
 
-    let client_id = format!("rt-{}", inner.sender);
+    let client_id = format!("rt-{}-{}", inner.sender, gen & 0xffff);
 
-    {
-        let inner_open = inner.clone();
-        keepalive(move |_| {
-            if send(&inner_open, &mqtt_connect(&client_id)) {
-                let _ = send(&inner_open, &mqtt_subscribe(&topic, 1));
-                inner_open.retry.set(0);
-                inner_open.status.set("connected".into());
+    let inner_open = inner.clone();
+    let onopen = Closure::<dyn FnMut()>::new(move || {
+        if inner_open.generation.get() != gen {
+            return;
+        }
+        let _ = send_raw(&inner_open, &mqtt_connect(&client_id));
+    });
+
+    let inner_msg = inner.clone();
+    let topic_sub = topic.clone();
+    let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+        if inner_msg.generation.get() != gen {
+            return;
+        }
+        let Ok(buf) = ev.data().dyn_into::<js_sys::ArrayBuffer>() else {
+            return;
+        };
+        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+        let Some(&first) = bytes.first() else {
+            return;
+        };
+        match first & 0xf0 {
+            0x20 => {
+                // CONNACK: check return code == 0x00, then SUBSCRIBE.
+                if bytes.get(3).copied() == Some(0x00) {
+                    let _ = send_raw(&inner_msg, &mqtt_subscribe(&topic_sub, 1));
+                } else {
+                    inner_msg.status.set("broker refused connection".into());
+                    schedule_reconnect(inner_msg.clone());
+                }
             }
-        });
-        let cb = KEEPALIVE.with(|k| {
-            let v = k.borrow();
-            v.last().map(|c| c.as_ref().unchecked_ref::<js_sys::Function>().clone())
-        });
-        if let Some(f) = cb {
-            ws.set_onopen(Some(&f));
-        }
-    }
-
-    {
-        let inner_msg = inner.clone();
-        keepalive(move |ev: web_sys::Event| {
-            let Ok(msg) = ev.dyn_into::<web_sys::MessageEvent>() else {
-                return;
-            };
-            let data = msg.data();
-            let Some(buf) = data.dyn_ref::<js_sys::ArrayBuffer>() else {
-                return;
-            };
-            let bytes = js_sys::Uint8Array::new(buf).to_vec();
-            if let Some((_, payload)) = parse_publish(&bytes) {
-                handle_publish(&inner_msg, &payload);
+            0x90 => {
+                // SUBACK: channel is live -> request peer snapshot and push local state.
+                inner_msg.retry.set(0);
+                let _ = send_encrypted(&inner_msg, &SyncPayload::SyncReq);
+                let items = inner_msg.todos.get_untracked();
+                if inner_msg.dirty.get() || !items.is_empty() {
+                    if send_encrypted(&inner_msg, &SyncPayload::State(items)) {
+                        inner_msg.dirty.set(false);
+                    }
+                }
+                inner_msg.status.set("synced (E2EE)".into());
             }
-        });
-        let cb = KEEPALIVE.with(|k| {
-            let v = k.borrow();
-            v.last().map(|c| c.as_ref().unchecked_ref::<js_sys::Function>().clone())
-        });
-        if let Some(f) = cb {
-            ws.set_onmessage(Some(&f));
+            0x30 => {
+                if let Some((msg_topic, payload)) = parse_publish(&bytes) {
+                    if msg_topic == topic_sub {
+                        handle_publish(&inner_msg, &payload);
+                    }
+                }
+            }
+            _ => {}
         }
-    }
+    });
 
-    {
-        let inner_close = inner.clone();
-        keepalive(move |_| {
-            inner_close.status.set("disconnected".into());
-            schedule_reconnect(inner_close.clone());
-        });
-        let cb = KEEPALIVE.with(|k| {
-            let v = k.borrow();
-            v.last().map(|c| c.as_ref().unchecked_ref::<js_sys::Function>().clone())
-        });
-        if let Some(f) = cb {
-            ws.set_onclose(Some(&f));
+    let inner_close = inner.clone();
+    let onclose = Closure::<dyn FnMut()>::new(move || {
+        if inner_close.generation.get() != gen {
+            return;
         }
-    }
+        inner_close.status.set("disconnected".into());
+        schedule_reconnect(inner_close.clone());
+    });
 
+    let inner_err = inner.clone();
+    let onerror = Closure::<dyn FnMut()>::new(move || {
+        if inner_err.generation.get() != gen {
+            return;
+        }
+        inner_err.status.set("relay error".into());
+    });
+
+    ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+    ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+    ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+    ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+
+    *inner.closures.borrow_mut() = Some(SocketClosures {
+        _onopen: onopen,
+        _onmessage: onmessage,
+        _onclose: onclose,
+        _onerror: onerror,
+    });
     *inner.ws.borrow_mut() = Some(ws);
-    inner.status.set("connecting".into());
+    inner.status.set("connecting...".into());
 }
 
-/// Keepalive ping so the broker does not drop an idle socket.
+fn ensure_connected(inner: &Rc<Inner>) {
+    let active = inner
+        .ws
+        .borrow()
+        .as_ref()
+        .map(|w| {
+            let s = w.ready_state();
+            s == WebSocket::OPEN || s == WebSocket::CONNECTING
+        })
+        .unwrap_or(false);
+    if active {
+        let _ = send_encrypted(inner, &SyncPayload::SyncReq);
+    } else {
+        inner.retry.set(0);
+        connect(inner.clone());
+    }
+}
+
 fn start_ping(inner: Rc<Inner>) {
+    let inner_ping = inner.clone();
     let closure = Closure::<dyn FnMut()>::new(move || {
-        let _ = send(&inner, &mqtt_ping());
+        if !send_raw(&inner_ping, &mqtt_ping()) {
+            ensure_connected(&inner_ping);
+        }
     });
     if let Some(win) = web_sys::window() {
         let _ = win.set_interval_with_callback_and_timeout_and_arguments_0(
             closure.as_ref().unchecked_ref(),
-            45_000,
+            30_000,
         );
     }
-    TIMERS.with(|t| t.borrow_mut().push(closure));
+    *inner._ping_cb.borrow_mut() = Some(closure);
 }
 
 pub struct SyncHandle {
@@ -567,6 +723,13 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         ls_set(K_TOKEN, &fresh);
         fresh
     });
+
+    // Hydrate encrypted local todos on startup before connecting.
+    let initial_todos = load_encrypted_todos(&token);
+    if !initial_todos.is_empty() {
+        todos.set(initial_todos);
+    }
+
     let epoch = ls_get(K_EPOCH)
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(1);
@@ -583,7 +746,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         .unwrap_or_default();
 
     let token_hex = RwSignal::new(token);
-    let status = RwSignal::new("idle".to_string());
+    let status = RwSignal::new("connecting...".to_string());
     let epoch_sig = RwSignal::new(epoch);
 
     let inner = Rc::new(Inner {
@@ -594,36 +757,48 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         seq: Cell::new(seq),
         sender,
         ws: RefCell::new(None),
+        closures: RefCell::new(None),
         last_seen: RefCell::new(last_seen),
         retry: Cell::new(0),
+        broker_idx: Cell::new(0),
+        generation: Cell::new(0),
+        reconnect_pending: Cell::new(false),
+        dirty: Cell::new(false),
+        _vis_cb: RefCell::new(None),
+        _online_cb: RefCell::new(None),
+        _ping_cb: RefCell::new(None),
     });
 
-    // Connect on first paint.
+    // Connect on boot.
     {
-        let inner = inner.clone();
-        after(0, move || connect(inner.clone()));
+        let inner_boot = inner.clone();
+        schedule_after(0, move || connect(inner_boot));
     }
     start_ping(inner.clone());
 
-    // Resume when the tab comes back: mobile browsers suspend sockets.
-    {
-        let inner = inner.clone();
-        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-            let doc_for_cb = doc.clone();
-            keepalive(move |_| {
-                let hidden = doc_for_cb.hidden();
-                if !hidden {
-                    connect(inner.clone());
+    // Auto-reconnect across tab/PWA backgrounding and network changes.
+    if let Some(win) = web_sys::window() {
+        if let Some(doc) = win.document() {
+            let doc_cb = doc.clone();
+            let inner_vis = inner.clone();
+            let vis_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                if !doc_cb.hidden() {
+                    ensure_connected(&inner_vis);
                 }
             });
-            let cb = KEEPALIVE.with(|k| {
-                let v = k.borrow();
-                v.last().map(|c| c.as_ref().unchecked_ref::<js_sys::Function>().clone())
-            });
-            if let Some(f) = cb {
-                doc.add_event_listener_with_callback("visibilitychange", &f).ok();
-            }
+            let _ = doc.add_event_listener_with_callback(
+                "visibilitychange",
+                vis_cb.as_ref().unchecked_ref(),
+            );
+            *inner._vis_cb.borrow_mut() = Some(vis_cb);
         }
+
+        let inner_online = inner.clone();
+        let online_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            ensure_connected(&inner_online);
+        });
+        let _ = win.add_event_listener_with_callback("online", online_cb.as_ref().unchecked_ref());
+        *inner._online_cb.borrow_mut() = Some(online_cb);
     }
 
     let broadcast = {
@@ -634,7 +809,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
     let pair = {
         let inner = inner.clone();
         Rc::new(move |token: String| {
-            let token = token.trim().to_string();
+            let token = token.trim().to_lowercase();
             if !token_is_valid(&token) {
                 inner.status.set("token must be 64 hex chars".into());
                 return;
@@ -643,7 +818,9 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
             inner.token_hex.set(token);
             inner.last_seen.borrow_mut().clear();
             inner.persist_seen();
-            inner.status.set("paired".into());
+            inner.persist_todos(&inner.todos.get_untracked());
+            inner.retry.set(0);
+            inner.status.set("paired — syncing".into());
             connect(inner.clone());
         }) as Rc<dyn Fn(String)>
     };
@@ -652,14 +829,18 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         let inner = inner.clone();
         Rc::new(move || {
             let fresh = new_token_hex();
+            let next_epoch = inner.epoch.get_untracked() + 1;
             ls_set(K_TOKEN, &fresh);
+            ls_set(K_EPOCH, &next_epoch.to_string());
             ls_del(K_SEEN);
             ls_set(K_SEQ, "0");
             inner.token_hex.set(fresh);
+            inner.epoch.set(next_epoch);
             inner.seq.set(0);
             inner.last_seen.borrow_mut().clear();
             inner.retry.set(0);
-            inner.status.set("reset — new token".into());
+            inner.persist_todos(&inner.todos.get_untracked());
+            inner.status.set("rotated — new private room".into());
             connect(inner.clone());
         }) as Rc<dyn Fn()>
     };
