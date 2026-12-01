@@ -688,6 +688,7 @@ fn connect(inner: Rc<Inner>) {
             0x20 => {
                 // CONNACK: check return code == 0x00, then SUBSCRIBE.
                 if bytes.get(3).copied() == Some(0x00) {
+                    log_info("broker accepted CONNECT — subscribing");
                     let _ = send_raw(&inner_msg, &mqtt_subscribe(&topic_sub, 1));
                 } else {
                     log_err("broker refused the MQTT CONNECT");

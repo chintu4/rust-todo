@@ -100,6 +100,7 @@ pub fn new_id() -> String {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+#[allow(dead_code)] // used by the attachment download path
 pub fn b64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
@@ -123,6 +124,7 @@ pub fn b64_encode(data: &[u8]) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn b64_value(c: u8) -> Option<u32> {
     match c {
         b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -134,6 +136,7 @@ fn b64_value(c: u8) -> Option<u32> {
     }
 }
 
+#[allow(dead_code)]
 pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if bytes.len() % 4 != 0 {
