@@ -550,7 +550,6 @@ pub fn App() -> impl IntoView {
                                                 restored.push(t.clone());
                                             }
                                         }
-                                        todo::save(list);
                                     });
                                 if !restored.is_empty() {
                                     (*broadcast)(restored);
