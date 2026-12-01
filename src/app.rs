@@ -68,6 +68,7 @@ pub fn App() -> impl IntoView {
 
     let sync = use_hardened_sync(todos);
     let broadcast_add = sync.broadcast_upsert.clone();
+    let broadcast_undo = sync.broadcast_upsert.clone();
     let broadcast_toggle = sync.broadcast_upsert.clone();
     let broadcast_delete = sync.broadcast_upsert.clone();
     let broadcast_clear = sync.broadcast_upsert.clone();
@@ -583,7 +584,7 @@ pub fn App() -> impl IntoView {
 
             {move || {
                 let Some(p) = pending_undo.get() else { return None };
-                let broadcast = broadcast_add.clone();
+                let broadcast = broadcast_undo.clone();
                 let todos_sig = todos;
                 Some(view! {
                     <div class="toast" role="status" aria-live="polite">
