@@ -3,19 +3,28 @@ use web_sys::window;
 
 const STORAGE_KEY: &str = "rust-todo.v1";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Todo {
     pub id: u32,
     pub text: String,
     pub completed: bool,
+    /// Tombstone. Deleted items stay in the list so the deletion can be
+    /// synced; the UI filters them out.
+    #[serde(default)]
+    pub deleted: bool,
+    /// Millisecond timestamp of the last change, used for last-write-wins.
+    #[serde(default)]
+    pub updated_at: f64,
 }
 
 impl Todo {
-    pub fn new(id: u32, text: impl Into<String>) -> Self {
+    pub fn new(id: u32, text: impl Into<String>, updated_at: f64) -> Self {
         Self {
             id,
             text: text.into(),
             completed: false,
+            deleted: false,
+            updated_at,
         }
     }
 }
@@ -39,6 +48,9 @@ impl Filter {
     }
 
     pub fn matches(self, todo: &Todo) -> bool {
+        if todo.deleted {
+            return false;
+        }
         match self {
             Filter::All => true,
             Filter::Active => !todo.completed,

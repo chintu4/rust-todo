@@ -1,0 +1,21 @@
+{
+  "name": "rust-todo",
+  "private": true,
+  "type": "module",
+  "description": "Leptos todo PWA with end-to-end encrypted sync over public MQTT",
+  "scripts": {
+    "build": "bash build.sh",
+    "typecheck": "tsc --noEmit",
+    "mcp:build": "tsc -p tsconfig.build.json",
+    "mcp:start": "node mcp-dist/server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "mqtt": "^5.10.4",
+    "zod": "^4.1.13"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^7.0.2"
+  }
+}

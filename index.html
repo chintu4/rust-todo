@@ -12,8 +12,22 @@
     />
     <meta name="referrer" content="no-referrer" />
     <title>Rust Todo — Private Sync</title>
+
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Rust Todo" />
+
     <link data-trunk rel="css" href="style.css" />
     <link data-trunk rel="rust" />
+
+    <link data-trunk rel="copy-file" href="pwa/manifest.webmanifest" />
+    <link data-trunk rel="copy-file" href="pwa/sw.js" />
+    <link data-trunk rel="copy-file" href="pwa/pwa.js" />
+    <link data-trunk rel="copy-file" href="pwa/_headers" />
+    <link data-trunk rel="copy-dir" href="pwa/icons" />
+
+    <script src="/pwa.js" defer></script>
   </head>
   <body></body>
 </html>
