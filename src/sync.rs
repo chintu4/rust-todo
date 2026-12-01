@@ -24,6 +24,7 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use hkdf::Hkdf;
 use leptos::prelude::*;
+use send_wrapper::SendWrapper;
 use sha2::Sha256;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -447,7 +448,7 @@ fn schedule_reconnect(inner: Rc<Inner>) {
     inner.retry.set(attempt);
     let delay = std::cmp::min(30_000i32, 500 * (1 << attempt.min(6)));
     inner.status.set(format!("reconnecting in {}s", delay / 1000));
-    after(delay, move || connect(inner));
+    after(delay, move || connect(inner.clone()));
 }
 
 fn connect(inner: Rc<Inner>) {
@@ -555,9 +556,9 @@ pub struct SyncHandle {
     pub token_hex: RwSignal<String>,
     pub status: RwSignal<String>,
     pub epoch: RwSignal<u64>,
-    pub broadcast_upsert: Rc<dyn Fn(Vec<Todo>)>,
-    pub pair_with_token: Rc<dyn Fn(String)>,
-    pub unpair_and_reset: Rc<dyn Fn()>,
+    pub broadcast_upsert: SendWrapper<Rc<dyn Fn(Vec<Todo>)>>,
+    pub pair_with_token: SendWrapper<Rc<dyn Fn(String)>>,
+    pub unpair_and_reset: SendWrapper<Rc<dyn Fn()>>,
 }
 
 pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
@@ -608,8 +609,9 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
     {
         let inner = inner.clone();
         if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            let doc_for_cb = doc.clone();
             keepalive(move |_| {
-                let hidden = doc.hidden();
+                let hidden = doc_for_cb.hidden();
                 if !hidden {
                     connect(inner.clone());
                 }
@@ -666,8 +668,8 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         token_hex: inner.token_hex,
         status: inner.status,
         epoch: inner.epoch,
-        broadcast_upsert: broadcast,
-        pair_with_token: pair,
-        unpair_and_reset: unpair,
+        broadcast_upsert: SendWrapper::new(broadcast),
+        pair_with_token: SendWrapper::new(pair),
+        unpair_and_reset: SendWrapper::new(unpair),
     }
 }

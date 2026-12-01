@@ -38,7 +38,7 @@ pub fn App() -> impl IntoView {
         });
         draft.set(String::new());
         if let Some(item) = created {
-            broadcast_add(vec![item]);
+            (*broadcast_add)(vec![item]);
         }
     };
 
@@ -91,7 +91,7 @@ pub fn App() -> impl IntoView {
                     <button type="button" on:click=copy_token>
                         {move || if copied.get() { "Copied" } else { "Copy Token" }}
                     </button>
-                    <button type="button" on:click=move |_| unpair_fn()>
+                    <button type="button" on:click=move |_| (*unpair_fn)()>
                         "Rotate & Reset"
                     </button>
                 </div>
@@ -106,7 +106,7 @@ pub fn App() -> impl IntoView {
                         type="button"
                         on:click=move |_| {
                             let val = pair_input.get_untracked();
-                            pair_fn(val);
+                            (*pair_fn)(val);
                             pair_input.set(String::new());
                         }
                     >
@@ -178,7 +178,7 @@ pub fn App() -> impl IntoView {
                                                 }
                                             });
                                             if let Some(up) = changed_item {
-                                                toggle_broadcast(vec![up]);
+                                                (*toggle_broadcast)(vec![up]);
                                             }
                                         }
                                     />
@@ -200,7 +200,7 @@ pub fn App() -> impl IntoView {
                                             }
                                         });
                                         if !tombstones.is_empty() {
-                                            delete_broadcast(tombstones);
+                                            (*delete_broadcast)(tombstones);
                                         }
                                     }
                                 >
@@ -231,7 +231,7 @@ pub fn App() -> impl IntoView {
                             todo::save(list);
                         });
                         if !cleared.is_empty() {
-                            broadcast_clear(cleared);
+                            (*broadcast_clear)(cleared);
                         }
                     }
                 >
