@@ -148,6 +148,32 @@ pub fn App() -> impl IntoView {
         }
     }
 
+    // Draw the pairing QR whenever the token changes. The canvas may not be
+    // mounted on the first run, so pwa.js retries briefly.
+    {
+        let token_sig = sync.token_hex;
+        Effect::new(move |_| {
+            let tok = token_sig.get();
+            if let Some(win) = web_sys::window() {
+                let loc = win.location();
+                let origin = loc.origin().unwrap_or_default();
+                let url = format!("{origin}/#pair={tok}");
+                let global = js_sys::global();
+                if let Ok(f) =
+                    js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("rustTodoQr"))
+                {
+                    if let Ok(func) = f.dyn_into::<js_sys::Function>() {
+                        let _ = func.call2(
+                            &wasm_bindgen::JsValue::NULL,
+                            &wasm_bindgen::JsValue::from_str(&url),
+                            &wasm_bindgen::JsValue::from_str("pair-qr"),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     let visible = Memo::new(move |_| {
         let current = filter.get();
         todos
@@ -180,6 +206,15 @@ pub fn App() -> impl IntoView {
                     <p class="hint">
                         "Copy the link below and send it to your other phone or laptop — by message or email. Open it there, and both devices share these tasks."
                     </p>
+                    <div class="qr-wrap">
+                        <canvas
+                            id="pair-qr"
+                            width="220"
+                            height="220"
+                            aria-label="Pairing QR code"
+                        ></canvas>
+                        <p class="hint">"Or scan this with your other device's camera."</p>
+                    </div>
                     <div class="sync-row">
                         <button class="primary" type="button" on:click=copy_link>
                             {move || if copied.get() { "Link copied ✓" } else { "Copy sync link" }}

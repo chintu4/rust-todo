@@ -70,6 +70,50 @@ window.rustTodoPreview = function (b64, mime, name) {
   }
 };
 
+// Draw the pairing QR. The library is vendored (pwa/qrcode.js) because the
+// CSP allows no CDN, and it exposes a browser global rather than an export.
+window.rustTodoQr = function (text, canvasId, attempt) {
+  attempt = attempt || 0;
+  var canvas = document.getElementById(canvasId);
+  if (!canvas) {
+    // The WASM may not have mounted yet; retry briefly rather than fail.
+    if (attempt < 20) {
+      setTimeout(function () {
+        window.rustTodoQr(text, canvasId, attempt + 1);
+      }, 150);
+    }
+    return;
+  }
+  try {
+    if (typeof qrcode !== "function") {
+      console.warn("[rust-todo] qr library missing");
+      return;
+    }
+    var qr = qrcode(0, "M");
+    qr.addData(text);
+    qr.make();
+    var count = qr.getModuleCount();
+    var size = canvas.width;
+    var quiet = 4;
+    var cell = Math.max(1, Math.floor(size / (count + quiet * 2)));
+    var span = cell * count;
+    var offset = Math.floor((size - span) / 2);
+    var ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = "#111111";
+    for (var r = 0; r < count; r++) {
+      for (var c = 0; c < count; c++) {
+        if (qr.isDark(r, c)) {
+          ctx.fillRect(offset + c * cell, offset + r * cell, cell, cell);
+        }
+      }
+    }
+  } catch (e) {
+    console.error("[rust-todo] qr render failed:", e);
+  }
+};
+
 (function () {
   if (!("serviceWorker" in navigator)) return;
 
