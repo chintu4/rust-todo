@@ -600,7 +600,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
     // Connect on first paint.
     {
         let inner = inner.clone();
-        after(0, move || connect(inner));
+        after(0, move || connect(inner.clone()));
     }
     start_ping(inner.clone());
 
@@ -609,7 +609,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         let inner = inner.clone();
         if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
             keepalive(move |_| {
-                let hidden = doc.hidden().unwrap_or(false);
+                let hidden = doc.hidden();
                 if !hidden {
                     connect(inner.clone());
                 }
