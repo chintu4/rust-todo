@@ -652,8 +652,6 @@ pub fn App() -> impl IntoView {
                                             {move || {
                                                 let toggle_id = id_steps_toggle.clone();
                                                 let step_b = step_broadcast.clone();
-                                                let add_b = step_add_broadcast.clone();
-                                                let add_id = id_steps_add.clone();
                                                 let steps = todos
                                                     .get()
                                                     .iter()
@@ -719,7 +717,7 @@ pub fn App() -> impl IntoView {
                                                         let mut updated = None;
                                                         todos
                                                             .update(|list| {
-                                                                if let Some(t) = list.iter_mut().find(|t| t.id == add_id) {
+                                                                if let Some(t) = list.iter_mut().find(|t| t.id == id_steps_add) {
                                                                     t.subtasks
                                                                         .push(todo::Subtask {
                                                                             id: todo::new_id(),
@@ -731,7 +729,7 @@ pub fn App() -> impl IntoView {
                                                                 }
                                                             });
                                                         if let Some(u) = updated {
-                                                            (*add_b)(vec![u]);
+                                                            (*step_add_broadcast)(vec![u]);
                                                         }
                                                         el.set_value("");
                                                     }
