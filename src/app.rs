@@ -35,7 +35,9 @@ pub fn App() -> impl IntoView {
         }
     };
 
-    let add: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+    let add: std::rc::Rc<dyn Fn()> = {
+        let broadcast_add = broadcast_add.clone();
+        std::rc::Rc::new(move || {
         let text = draft.get().trim().to_string();
         if text.is_empty() {
             return;
@@ -53,7 +55,8 @@ pub fn App() -> impl IntoView {
         if let Some(item) = created {
             (*broadcast_add)(vec![item]);
         }
-    });
+        })
+    };
 
     let copy_token = move |_| {
         let tok = sync.token_hex.get_untracked();
