@@ -108,7 +108,7 @@ pub fn App() -> impl IntoView {
     let copy_link = move |_| {
         let tok = sync.token_hex.get_untracked();
         if let Some(win) = web_sys::window() {
-            if let Ok(loc) = win.location() {
+            let loc = win.location();
                 let origin = loc.origin().unwrap_or_else(|_| String::new());
                 let url = format!("{origin}/#pair={tok}");
                 let clip = win.navigator().clipboard();
@@ -135,7 +135,7 @@ pub fn App() -> impl IntoView {
     {
         let pair_now = sync.pair_with_token.clone();
         if let Some(win) = web_sys::window() {
-            if let Ok(loc) = win.location() {
+            let loc = win.location();
                 let hash = loc.hash().unwrap_or_default();
                 if hash.contains("pair=") {
                     let tok = normalize_token_input(&hash);
