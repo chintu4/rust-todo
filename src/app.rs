@@ -22,7 +22,7 @@ pub fn App() -> impl IntoView {
     let pair_fn = sync.pair_with_token.clone();
     let unpair_fn = sync.unpair_and_reset.clone();
 
-    let add = move || {
+    let add: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
         let text = draft.get().trim().to_string();
         if text.is_empty() {
             return;
@@ -40,7 +40,7 @@ pub fn App() -> impl IntoView {
         if let Some(item) = created {
             (*broadcast_add)(vec![item]);
         }
-    };
+    });
 
     let copy_token = move |_| {
         let tok = sync.token_hex.get_untracked();
@@ -121,13 +121,19 @@ pub fn App() -> impl IntoView {
                     placeholder="What needs doing?"
                     prop:value=move || draft.get()
                     on:input=move |ev| draft.set(event_target_value(&ev))
-                    on:keydown=move |ev: ev::KeyboardEvent| {
-                        if ev.key() == "Enter" {
-                            add();
+                    on:keydown={
+                        let add = add.clone();
+                        move |ev: ev::KeyboardEvent| {
+                            if ev.key() == "Enter" {
+                                (*add)();
+                            }
                         }
                     }
                 />
-                <button class="add" type="button" on:click=move |_| add()>"Add"</button>
+                <button class="add" type="button" on:click={
+                    let add = add.clone();
+                    move |_| (*add)()
+                }>"Add"</button>
             </div>
 
             <div class="filters">
