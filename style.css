@@ -612,3 +612,8 @@ footer {
   flex: 1;
   white-space: nowrap;
 }
+
+/* Keep the read-only token field readable on narrow screens above action buttons */
+.panel.nested .sync-row input {
+  flex: 1 1 100%;
+}

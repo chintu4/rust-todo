@@ -8,7 +8,7 @@
  *   - everything else: network, then cache
  */
 
-const VERSION = "rust-todo-v3";
+const VERSION = "rust-todo-v4";
 const SHELL = [
   "/",
   "/index.html",
@@ -19,11 +19,32 @@ const SHELL = [
   "/icons/icon-512.png",
 ];
 
+function isHashedAsset(url) {
+  return /-[a-z0-9]{8,}\.(js|wasm|css)$/.test(url.pathname);
+}
+
+async function precacheShellAndHashedAssets(cache) {
+  await cache.addAll(SHELL).catch(() => {});
+  try {
+    const res = await fetch("/index.html", { cache: "no-store" });
+    if (!res.ok) return;
+    await cache.put("/index.html", res.clone());
+    const html = await res.text();
+    const matches = html.matchAll(/(?:href|src)=["'](\/[^"'\s]+-[a-z0-9]{8,}\.(?:js|wasm|css))["']/gi);
+    const assets = [...new Set([...matches].map((m) => m[1]))];
+    if (assets.length > 0) {
+      await cache.addAll(assets).catch(() => {});
+    }
+  } catch {
+    // Offline during install: SHELL entries already cached above.
+  }
+}
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(VERSION);
-      await cache.addAll(SHELL).catch(() => {});
+      await precacheShellAndHashedAssets(cache);
       await self.skipWaiting();
     })(),
   );
@@ -38,10 +59,6 @@ self.addEventListener("activate", (event) => {
     })(),
   );
 });
-
-function isHashedAsset(url) {
-  return /-[a-z0-9]{8,}\.(js|wasm|css)$/.test(url.pathname);
-}
 
 self.addEventListener("fetch", (event) => {
   const request = event.request;

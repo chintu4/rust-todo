@@ -58,6 +58,9 @@ pub fn App() -> impl IntoView {
     let draft = RwSignal::new(String::new());
     let pair_input = RwSignal::new(String::new());
     let copied = RwSignal::new(false);
+    let copy_gen = RwSignal::new(0_u64);
+    let notice = RwSignal::new(None::<String>);
+    let notice_gen = RwSignal::new(0_u64);
     let show_token = RwSignal::new(false);
     let attach_target = RwSignal::new(None::<String>);
     let pending_undo = RwSignal::new(None::<PendingUndo>);
@@ -107,6 +110,40 @@ pub fn App() -> impl IntoView {
         })
     };
 
+    let mark_copied = move || {
+        let next = copy_gen.get_untracked().wrapping_add(1);
+        copy_gen.set(next);
+        copied.set(true);
+        let reset_cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+            if copy_gen.get_untracked() == next {
+                copied.set(false);
+            }
+        });
+        if let Some(win) = web_sys::window() {
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                reset_cb.as_ref().unchecked_ref(),
+                2500,
+            );
+        }
+    };
+
+    let show_notice = move |msg: String| {
+        let next = notice_gen.get_untracked().wrapping_add(1);
+        notice_gen.set(next);
+        notice.set(Some(msg));
+        let dismiss_cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+            if notice_gen.get_untracked() == next {
+                notice.set(None);
+            }
+        });
+        if let Some(win) = web_sys::window() {
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                dismiss_cb.as_ref().unchecked_ref(),
+                5000,
+            );
+        }
+    };
+
     let copy_token = move |_| {
         let tok = sync.token_hex.get_untracked();
         if let Some(win) = web_sys::window() {
@@ -116,7 +153,7 @@ pub fn App() -> impl IntoView {
             spawn_local(async move {
                 match wasm_bindgen_futures::JsFuture::from(promise).await {
                     Ok(_) => {
-                        copied.set(true);
+                        mark_copied();
                         sync.pair_feedback
                             .set("Token copied — paste it on your other device.".into());
                     }
@@ -142,7 +179,7 @@ pub fn App() -> impl IntoView {
             spawn_local(async move {
                 match wasm_bindgen_futures::JsFuture::from(promise).await {
                     Ok(_) => {
-                        copied.set(true);
+                        mark_copied();
                         sync.pair_feedback
                             .set("Link copied — send it to your other device.".into());
                     }
@@ -252,7 +289,13 @@ pub fn App() -> impl IntoView {
                                 <button type="button" on:click=copy_token>
                                     {move || if copied.get() { "Copied" } else { "Copy Token" }}
                                 </button>
-                                <button type="button" on:click=move |_| (*unpair_fn)()>
+                                <button
+                                    type="button"
+                                    on:click=move |_| {
+                                        copied.set(false);
+                                        (*unpair_fn)();
+                                    }
+                                >
                                     "Unlink this device"
                                 </button>
                             </div>
@@ -582,6 +625,23 @@ pub fn App() -> impl IntoView {
                 })
             }}
 
+            {move || {
+                let Some(msg) = notice.get() else { return None };
+                Some(view! {
+                    <div class="toast" role="status" aria-live="polite">
+                        <span class="toast-text">{msg}</span>
+                        <button
+                            type="button"
+                            class="toast-close"
+                            aria-label="Dismiss"
+                            on:click=move |_| notice.set(None)
+                        >
+                            "×"
+                        </button>
+                    </div>
+                })
+            }}
+
             <input
                 id="file-input"
                 type="file"
@@ -600,7 +660,7 @@ pub fn App() -> impl IntoView {
                     let size = file.size() as u32;
                     let target = attach_target.get_untracked();
                     if (size as usize) > todo::MAX_ATTACH_BYTES {
-                        sync.status.set("file too large — 96 KB max".into());
+                        show_notice("File too large — 96 KB max".into());
                         input.set_value("");
                         return;
                     }
