@@ -6,6 +6,27 @@ use wasm_bindgen::JsCast;
 use crate::sync::{normalize_token_input, now_ms, token_is_valid, use_hardened_sync};
 use crate::todo::{self, Filter, Todo};
 
+/// Translate the sync engine's internal status into something a person can
+/// read at a glance. The raw string is still logged to the console.
+fn status_view(raw: &str) -> (&'static str, &'static str) {
+    let s = raw.to_ascii_lowercase();
+    if s.contains("synced") {
+        ("Synced", "ok")
+    } else if s.contains("waiting") || s.contains("connect") || s.contains("paired") {
+        ("Linked — waiting", "wait")
+    } else if s.contains("offline")
+        || s.contains("disconnect")
+        || s.contains("reconnect")
+        || s.contains("blocked")
+        || s.contains("error")
+        || s.contains("refused")
+    {
+        ("Offline", "warn")
+    } else {
+        ("On this device", "idle")
+    }
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let todos = RwSignal::new(Vec::<Todo>::new());
@@ -83,6 +104,50 @@ pub fn App() -> impl IntoView {
         }
     };
 
+    // A link is far friendlier than a 64-character token: send it, tap it.
+    let copy_link = move |_| {
+        let tok = sync.token_hex.get_untracked();
+        if let Some(win) = web_sys::window() {
+            if let Ok(loc) = win.location() {
+                let origin = loc.origin().unwrap_or_else(|_| String::new());
+                let url = format!("{origin}/#pair={tok}");
+                let clip = win.navigator().clipboard();
+                let promise = clip.write_text(&url);
+                spawn_local(async move {
+                    match wasm_bindgen_futures::JsFuture::from(promise).await {
+                        Ok(_) => {
+                            copied.set(true);
+                            sync.pair_feedback
+                                .set("Link copied — send it to your other device.".into());
+                        }
+                        Err(_) => {
+                            show_token.set(true);
+                            sync.pair_feedback
+                                .set("Clipboard blocked — copy the token under Advanced.".into());
+                        }
+                    }
+                });
+            }
+        }
+    };
+
+    // Opening a sync link pairs on its own: the token arrives in the fragment.
+    {
+        let pair_now = sync.pair_with_token.clone();
+        if let Some(win) = web_sys::window() {
+            if let Ok(loc) = win.location() {
+                let hash = loc.hash().unwrap_or_default();
+                if hash.contains("pair=") {
+                    let tok = normalize_token_input(&hash);
+                    if token_is_valid(&tok) {
+                        (*pair_now)(tok);
+                        let _ = loc.set_hash("");
+                    }
+                }
+            }
+        }
+    }
+
     let visible = Memo::new(move |_| {
         let current = filter.get();
         todos
@@ -102,13 +167,28 @@ pub fn App() -> impl IntoView {
 
     view! {
         <main class="app">
-            <h1>"Rust Todo"</h1>
-            <p class="subtitle">
-                "Client-side AES-256-GCM + HKDF sync. "
-                {move || format!("{} · Epoch {}", sync.status.get(), sync.epoch.get())}
-            </p>
+            <header class="app-header">
+                <h1>"Your tasks"</h1>
+                <span class=move || format!("pill {}", status_view(&sync.status.get()).1)>
+                    {move || status_view(&sync.status.get()).0}
+                </span>
+            </header>
 
-            <section class="sync-panel" aria-label="Device pairing and privacy controls">
+            <details class="panel">
+                <summary>"Sync with another device"</summary>
+                <div class="panel-body">
+                    <p class="hint">
+                        "Copy the link below and send it to your other phone or laptop — by message or email. Open it there, and both devices share these tasks."
+                    </p>
+                    <div class="sync-row">
+                        <button class="primary" type="button" on:click=copy_link>
+                            {move || if copied.get() { "Link copied ✓" } else { "Copy sync link" }}
+                        </button>
+                    </div>
+                    <p class="hint">"Or, if you received a link from your other device, paste it here:"</p>
+                    <details class="panel nested">
+                        <summary>"Advanced"</summary>
+                        <div class="panel-body">
                 <div class="sync-row">
                     <input
                         type=move || if show_token.get() { "text" } else { "password" }
@@ -130,13 +210,15 @@ pub fn App() -> impl IntoView {
                         {move || if copied.get() { "Copied" } else { "Copy Token" }}
                     </button>
                     <button type="button" on:click=move |_| (*unpair_fn)()>
-                        "Rotate & Reset"
+                        "Unlink this device"
                     </button>
                 </div>
+                        </div>
+                    </details>
                 <div class="sync-row">
                     <input
                         type="text"
-                        placeholder="Paste peer 256-bit token (auto-pairs on valid 64 hex)..."
+                        placeholder="Paste the link from your other device"
                         prop:value=move || pair_input.get()
                         on:input=move |ev| {
                             let val = event_target_value(&ev);
@@ -167,7 +249,7 @@ pub fn App() -> impl IntoView {
                             }
                         }
                     >
-                        "Pair Device"
+                        "Link device"
                     </button>
                 </div>
                 {move || {
@@ -178,12 +260,13 @@ pub fn App() -> impl IntoView {
                         Some(view! { <p class="subtitle">{fb}</p> })
                     }
                 }}
-            </section>
+                </div>
+            </details>
 
             <div class="new-todo">
                 <input
                     type="text"
-                    placeholder="What needs doing?"
+                    placeholder="Add a task…"
                     prop:value=move || draft.get()
                     on:input=move |ev| draft.set(event_target_value(&ev))
                     on:keydown={
@@ -219,6 +302,17 @@ pub fn App() -> impl IntoView {
             </div>
 
             <ul class="todos">
+                {move || {
+                    if visible.get().is_empty() {
+                        Some(view! {
+                            <li class="empty">
+                                "No tasks yet. Type one above and press Enter."
+                            </li>
+                        })
+                    } else {
+                        None
+                    }
+                }}
                 <For
                     each=move || visible.get()
                     key=|item| (item.id.clone(), item.completed, item.updated_at.to_bits())

@@ -371,3 +371,157 @@ footer {
 .boot-error {
   color: var(--accent);
 }
+
+/* Header and status pill */
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+.app-header h1 {
+  margin: 0;
+}
+
+.pill {
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.pill.ok {
+  color: #15803d;
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+
+.pill.wait {
+  color: #a16207;
+  border-color: #fde68a;
+  background: #fefce8;
+}
+
+.pill.warn {
+  color: #b91c1c;
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+@media (prefers-color-scheme: dark) {
+  .pill.ok {
+    color: #4ade80;
+    border-color: #166534;
+    background: #052e16;
+  }
+  .pill.wait {
+    color: #fbbf24;
+    border-color: #78350f;
+    background: #1c1917;
+  }
+  .pill.warn {
+    color: #f87171;
+    border-color: #7f1d1d;
+    background: #1f1315;
+  }
+}
+
+/* Collapsible panels */
+.panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  margin-bottom: 1.25rem;
+  overflow: hidden;
+}
+
+.panel > summary {
+  cursor: pointer;
+  padding: 0.85rem 1rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  list-style: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: var(--tap);
+}
+
+.panel > summary::-webkit-details-marker {
+  display: none;
+}
+
+.panel > summary::after {
+  content: "\2304";
+  color: var(--muted);
+  font-size: 1.1rem;
+}
+
+.panel[open] > summary::after {
+  content: "\2303";
+}
+
+.panel-body {
+  padding: 0 1rem 1rem;
+}
+
+.panel.nested {
+  margin-bottom: 0;
+  border-style: dashed;
+}
+
+.panel.nested > summary {
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--muted);
+  min-height: 2.5rem;
+}
+
+.hint {
+  margin: 0 0 0.6rem;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.sync-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.6rem;
+}
+
+.sync-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.6rem 0.75rem;
+  font: inherit;
+  font-size: max(1rem, 16px);
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  min-height: var(--tap);
+}
+
+.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+  width: 100%;
+}
+
+.todos li.empty {
+  justify-content: center;
+  color: var(--muted);
+  font-size: 0.875rem;
+  padding: 1.5rem 1rem;
+  text-align: center;
+  min-height: 4rem;
+}

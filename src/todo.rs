@@ -62,7 +62,7 @@ impl Filter {
     pub fn label(self) -> &'static str {
         match self {
             Filter::All => "All",
-            Filter::Active => "Active",
+            Filter::Active => "To do",
             Filter::Completed => "Done",
         }
     }
