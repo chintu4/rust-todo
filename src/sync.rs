@@ -33,7 +33,7 @@ pub fn log_info(msg: &str) {
 }
 
 pub fn log_err(msg: &str) {
-    web_sys::console::error_1(&format!("[rust-todo] {msg}\").into());
+    web_sys::console::error_1(&format!("[rust-todo] {msg}").into());
 }
 
 const BROKERS: &[&str] = &[
