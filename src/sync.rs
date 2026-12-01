@@ -4,12 +4,16 @@
 //! Threat model:
 //!   - Public brokers see a 256-bit HKDF-derived room topic, ciphertext, IP,
 //!     and packet timing/length. They never see todos, attachments, or tokens.
-//!   - Messages use non-retained MQTT PUBLISH (QoS 0) so no ciphertext rests
-//!     on public broker storage; peers converge via encrypted SyncReq/State.
-//!   - Local storage is encrypted at rest with an HKDF-derived storage key.
+//!   - Todo state uses non-retained MQTT PUBLISH (QoS 0) so no task text rests
+//!     on public broker storage; peers converge via encrypted SyncReq/State,
+//!     periodic anti-entropy polls, and wake/visibility triggers.
+//!   - Encrypted content-addressed attachment blobs are retained on a
+//!     sub-topic with offline pending-upload flushing and orphan GC.
+//!   - Local storage is encrypted at rest with an HKDF-derived storage key and
+//!     checked against browser storage quota.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use aes_gcm::aead::{Aead, Payload};
@@ -26,8 +30,6 @@ use crate::todo::{self, Todo};
 
 // ------------------------------------------------------------- diagnostics
 
-/// Anything that fails silently should leave a line in the console, so a
-/// blank page or a dead button always has an explanation somewhere.
 pub fn log_info(msg: &str) {
     web_sys::console::log_1(&format!("[rust-todo] {msg}").into());
 }
@@ -48,6 +50,8 @@ const K_SEQ: &str = "rust-todo.v2.seq";
 const K_NODE: &str = "rust-todo.v2.node";
 const K_SEEN: &str = "rust-todo.v2.seen";
 const K_ENC_TODOS: &str = "rust-todo.v2.todos.enc";
+const K_PENDING_ATT: &str = "rust-todo.v2.att.pending";
+const ATT_KEY_PREFIX: &str = "rust-todo.v2.att.";
 const MAX_TODOS: usize = 2000;
 const TOMBSTONE_TTL_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
 
@@ -63,9 +67,16 @@ fn ls_get(key: &str) -> Option<String> {
     storage().and_then(|s| s.get_item(key).ok().flatten())
 }
 
-fn ls_set(key: &str, value: &str) {
-    if let Some(s) = storage() {
-        let _ = s.set_item(key, value);
+fn ls_set(key: &str, value: &str) -> bool {
+    let Some(s) = storage() else {
+        return false;
+    };
+    match s.set_item(key, value) {
+        Ok(()) => true,
+        Err(err) => {
+            log_err(&format!("localStorage.setItem({key}) failed (quota?): {err:?}"));
+            false
+        }
     }
 }
 
@@ -189,16 +200,16 @@ fn derive(token_hex: &str) -> Option<DerivedKeys> {
     })
 }
 
-fn save_encrypted_todos(token_hex: &str, todos: &[Todo]) {
+fn save_encrypted_todos(token_hex: &str, todos: &[Todo]) -> bool {
     let Some(keys) = derive(token_hex) else {
-        return;
+        return false;
     };
     let Ok(plain) = serde_json::to_vec(todos) else {
-        return;
+        return false;
     };
     let iv = random_bytes(12);
     let Ok(cipher) = Aes256Gcm::new_from_slice(&keys.storage_key) else {
-        return;
+        return false;
     };
     let Ok(ct) = cipher.encrypt(
         Nonce::from_slice(&iv),
@@ -207,11 +218,11 @@ fn save_encrypted_todos(token_hex: &str, todos: &[Todo]) {
             aad: b"rust-todo.local.v2",
         },
     ) else {
-        return;
+        return false;
     };
     let mut blob = iv;
     blob.extend_from_slice(&ct);
-    ls_set(K_ENC_TODOS, &hex_encode(&blob));
+    ls_set(K_ENC_TODOS, &hex_encode(&blob))
 }
 
 fn load_encrypted_todos(token_hex: &str) -> Vec<Todo> {
@@ -235,11 +246,44 @@ fn load_encrypted_todos(token_hex: &str) -> Vec<Todo> {
         }
     }
     let legacy = todo::load_legacy();
-    if !legacy.is_empty() {
-        save_encrypted_todos(token_hex, &legacy);
+    if !legacy.is_empty() && save_encrypted_todos(token_hex, &legacy) {
         todo::clear_legacy();
     }
     legacy
+}
+
+/// Remove `rust-todo.v2.att.<id>` entries no longer referenced by any todo
+/// (including tombstones still inside their retention window), freeing quota.
+fn gc_orphaned_attachments(todos: &[Todo], pending_att: &HashSet<String>) {
+    let Some(store) = storage() else {
+        return;
+    };
+    let mut live: HashSet<&str> = HashSet::new();
+    for t in todos {
+        for a in &t.attachments {
+            if !a.id.is_empty() {
+                live.insert(a.id.as_str());
+            }
+        }
+    }
+    for id in pending_att {
+        live.insert(id.as_str());
+    }
+
+    let len = store.length().unwrap_or(0);
+    let mut orphan_keys = Vec::new();
+    for i in 0..len {
+        if let Ok(Some(key)) = store.key(i) {
+            if let Some(id) = key.strip_prefix(ATT_KEY_PREFIX) {
+                if id != "pending" && !live.contains(id) {
+                    orphan_keys.push(key);
+                }
+            }
+        }
+    }
+    for key in orphan_keys {
+        let _ = store.remove_item(&key);
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -256,9 +300,9 @@ struct Wire {
     q: u64,
     /// epoch
     e: u64,
-    /// 12-byte iv, hex
+    /// 12-byte iv, base64
     n: String,
-    /// ciphertext, hex
+    /// ciphertext, base64
     c: String,
 }
 
@@ -274,6 +318,7 @@ struct Inner {
     token_hex: RwSignal<String>,
     status: RwSignal<String>,
     pair_feedback: RwSignal<String>,
+    storage_warning: RwSignal<Option<String>>,
     peer_seen: RwSignal<bool>,
     epoch: RwSignal<u64>,
     seq: Cell<u64>,
@@ -281,6 +326,9 @@ struct Inner {
     ws: RefCell<Option<WebSocket>>,
     closures: RefCell<Option<SocketClosures>>,
     last_seen: RefCell<HashMap<String, u64>>,
+    pending_att: RefCell<HashSet<String>>,
+    requested_att: RefCell<HashSet<String>>,
+    next_sub_id: Cell<u16>,
     retry: Cell<u32>,
     broker_idx: Cell<usize>,
     generation: Cell<u64>,
@@ -303,18 +351,46 @@ impl Inner {
     fn next_seq(&self) -> u64 {
         let next = self.seq.get() + 1;
         self.seq.set(next);
-        ls_set(K_SEQ, &next.to_string());
+        let _ = ls_set(K_SEQ, &next.to_string());
         next
+    }
+
+    fn alloc_sub_id(&self) -> u16 {
+        let id = self.next_sub_id.get();
+        let next = if id >= 60_000 { 10 } else { id + 1 };
+        self.next_sub_id.set(next);
+        id
     }
 
     fn persist_seen(&self) {
         if let Ok(json) = serde_json::to_string(&*self.last_seen.borrow()) {
-            ls_set(K_SEEN, &json);
+            let _ = ls_set(K_SEEN, &json);
         }
     }
 
-    fn persist_todos(&self, list: &[Todo]) {
-        save_encrypted_todos(&self.token_hex.get_untracked(), list);
+    fn persist_pending_att(&self) {
+        let list: Vec<String> = self.pending_att.borrow().iter().cloned().collect();
+        if list.is_empty() {
+            ls_del(K_PENDING_ATT);
+        } else if let Ok(json) = serde_json::to_string(&list) {
+            let _ = ls_set(K_PENDING_ATT, &json);
+        }
+    }
+
+    fn persist_todos(&self, list: &[Todo]) -> bool {
+        gc_orphaned_attachments(list, &self.pending_att.borrow());
+        let ok = save_encrypted_todos(&self.token_hex.get_untracked(), list);
+        if ok {
+            if self.storage_warning.get_untracked().is_some() {
+                self.storage_warning.set(None);
+            }
+        } else {
+            self.storage_warning.set(Some(
+                "Browser storage full — delete old tasks or attachments so changes save locally."
+                    .into(),
+            ));
+        }
+        ok
     }
 }
 
@@ -403,7 +479,7 @@ fn mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
     push_str(&mut body, topic);
     body.extend_from_slice(payload);
 
-    // Non-retained QoS 0 (0x30): public broker never stores ciphertext at rest.
+    // Non-retained QoS 0 (0x30): public broker never stores task text at rest.
     let mut pkt = vec![0x30];
     pkt.extend_from_slice(&encode_len(body.len()));
     pkt.extend_from_slice(&body);
@@ -483,9 +559,6 @@ fn send_encrypted(inner: &Rc<Inner>, msg: &SyncPayload) -> bool {
         s: inner.sender.clone(),
         q: seq,
         e: epoch,
-        // base64, not hex: hex doubles the ciphertext, and with a 96 KB
-        // attachment inside the state that is the difference between a
-        // 170 KB frame and a 340 KB one.
         n: crate::todo::b64_encode(&iv),
         c: crate::todo::b64_encode(&ct),
     };
@@ -493,14 +566,17 @@ fn send_encrypted(inner: &Rc<Inner>, msg: &SyncPayload) -> bool {
         return false;
     };
 
-    let kb = json.len().div_ceil(1024);
-    inner.status.set(format!("sending {kb} KB…"));
+    // Only surface byte-size progress for real State pushes, never handshake SyncReq.
+    if matches!(msg, SyncPayload::State(_)) {
+        let kb = json.len().div_ceil(1024);
+        inner.status.set(format!("sending {kb} KB…"));
+    }
     send_raw(inner, &mqtt_publish(&topic, &json))
 }
 
 fn publish_state(inner: &Rc<Inner>) {
     let items = inner.todos.get_untracked();
-    inner.persist_todos(&items);
+    let _ = inner.persist_todos(&items);
     if send_encrypted(inner, &SyncPayload::State(items)) {
         inner.dirty.set(false);
         if inner.peer_seen.get_untracked() {
@@ -514,9 +590,43 @@ fn publish_state(inner: &Rc<Inner>) {
     }
 }
 
+/// Flush any attachments uploaded while offline once a broker connection opens.
+fn flush_pending_attachments(inner: &Rc<Inner>) {
+    let pending: Vec<String> = inner.pending_att.borrow().iter().cloned().collect();
+    if pending.is_empty() {
+        return;
+    }
+    let token = inner.token_hex.get_untracked();
+    let mut sent_ids = Vec::new();
+    for id in pending {
+        match load_att_blob(&token, &id) {
+            Some(bytes) => {
+                if publish_attachment(inner, &id, &bytes) {
+                    sent_ids.push(id);
+                }
+            }
+            None => {
+                // Blob no longer in storage (e.g., task deleted before reconnect).
+                sent_ids.push(id);
+            }
+        }
+    }
+    if !sent_ids.is_empty() {
+        {
+            let mut set = inner.pending_att.borrow_mut();
+            for id in &sent_ids {
+                set.remove(id);
+            }
+        }
+        inner.persist_pending_att();
+        log_info(&format!("flushed {} queued attachment(s)", sent_ids.len()));
+    }
+}
+
 /// Retries SyncReq at +2.5s and +6s after SUBACK until a peer replies, so two
 /// devices pairing a few seconds apart always discover each other.
 fn schedule_sync_handshake(inner: Rc<Inner>, gen: u64) {
+    flush_pending_attachments(&inner);
     let _ = send_encrypted(&inner, &SyncPayload::SyncReq);
     let items = inner.todos.get_untracked();
     if inner.dirty.get() || !items.is_empty() {
@@ -531,12 +641,11 @@ fn schedule_sync_handshake(inner: Rc<Inner>, gen: u64) {
             if inner_retry.generation.get() != gen || inner_retry.peer_seen.get_untracked() {
                 return;
             }
+            flush_pending_attachments(&inner_retry);
             let _ = send_encrypted(&inner_retry, &SyncPayload::SyncReq);
             let snap = inner_retry.todos.get_untracked();
-            if !snap.is_empty() {
-                if send_encrypted(&inner_retry, &SyncPayload::State(snap)) {
-                    inner_retry.dirty.set(false);
-                }
+            if !snap.is_empty() && send_encrypted(&inner_retry, &SyncPayload::State(snap)) {
+                inner_retry.dirty.set(false);
             }
         });
     }
@@ -606,6 +715,7 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
 
     match sync_msg {
         SyncPayload::SyncReq => {
+            flush_pending_attachments(inner);
             let items = inner.todos.get_untracked();
             if send_encrypted(inner, &SyncPayload::State(items)) {
                 inner.dirty.set(false);
@@ -634,9 +744,10 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
                     });
                     list.truncate(MAX_TODOS);
                 }
-                inner.persist_todos(list);
+                let _ = inner.persist_todos(list);
             });
             if first_contact || inner.dirty.get() {
+                flush_pending_attachments(inner);
                 let items = inner.todos.get_untracked();
                 if !items.is_empty() && send_encrypted(inner, &SyncPayload::State(items)) {
                     inner.dirty.set(false);
@@ -679,6 +790,8 @@ fn connect(inner: Rc<Inner>) {
     let gen = inner.generation.get().wrapping_add(1);
     inner.generation.set(gen);
     inner.reconnect_pending.set(false);
+    // Reset per-socket attachment subscription tracking so a new socket re-subscribes if needed.
+    inner.requested_att.borrow_mut().clear();
 
     if let Some(old) = inner.ws.borrow_mut().take() {
         old.set_onopen(None);
@@ -782,19 +895,32 @@ fn ensure_connected(inner: &Rc<Inner>) {
         })
         .unwrap_or(false);
     if active {
+        flush_pending_attachments(inner);
         let _ = send_encrypted(inner, &SyncPayload::SyncReq);
+        request_missing_attachments(inner);
     } else {
         inner.retry.set(0);
         connect(inner.clone());
     }
 }
 
-/// 15s keepalive ping prevents public MQTT brokers from dropping idle WSS tabs.
+/// 15s keepalive ping prevents public MQTT brokers from dropping idle WSS tabs,
+/// and periodically checks for peer state / pending uploads so waking devices catch up.
 fn start_ping(inner: Rc<Inner>) {
     let inner_ping = inner.clone();
+    let ticks = Cell::new(0u32);
     let closure = Closure::<dyn FnMut()>::new(move || {
         if !send_raw(&inner_ping, &mqtt_ping()) {
             ensure_connected(&inner_ping);
+            return;
+        }
+        let n = ticks.get().wrapping_add(1);
+        ticks.set(n);
+        flush_pending_attachments(&inner_ping);
+        // Every 30s (every 2nd tick), send an encrypted SyncReq anti-entropy pulse
+        // so a device that woke from sleep converges without needing a manual edit.
+        if n % 2 == 0 {
+            let _ = send_encrypted(&inner_ping, &SyncPayload::SyncReq);
         }
     });
     if let Some(win) = web_sys::window() {
@@ -805,7 +931,6 @@ fn start_ping(inner: Rc<Inner>) {
     }
     *inner._ping_cb.borrow_mut() = Some(closure);
 }
-
 
 // --------------------------------------------------------- attachment blobs
 
@@ -833,14 +958,14 @@ fn att_id_from_topic(topic: &str, room_topic: &str) -> Option<String> {
 
 /// Attachments live in their own localStorage entry, encrypted with the same
 /// storage key as the list, so a checkbox tap never re-serialises them.
-pub fn save_att_blob(token_hex: &str, id: &str, bytes: &[u8]) {
+pub fn save_att_blob(token_hex: &str, id: &str, bytes: &[u8]) -> bool {
     let Some(keys) = derive(token_hex) else {
-        return;
+        return false;
     };
     let iv = random_bytes(12);
     let aad = format!("rust-todo.att.v2|{id}");
     let Ok(cipher) = Aes256Gcm::new_from_slice(&keys.storage_key) else {
-        return;
+        return false;
     };
     let Ok(ct) = cipher.encrypt(
         Nonce::from_slice(&iv),
@@ -849,16 +974,16 @@ pub fn save_att_blob(token_hex: &str, id: &str, bytes: &[u8]) {
             aad: aad.as_bytes(),
         },
     ) else {
-        return;
+        return false;
     };
     let mut blob = iv;
     blob.extend_from_slice(&ct);
-    ls_set(&format!("rust-todo.v2.att.{id}"), &hex_encode(&blob));
+    ls_set(&format!("{ATT_KEY_PREFIX}{id}"), &hex_encode(&blob))
 }
 
 pub fn load_att_blob(token_hex: &str, id: &str) -> Option<Vec<u8>> {
     let keys = derive(token_hex)?;
-    let raw = ls_get(&format!("rust-todo.v2.att.{id}"))?;
+    let raw = ls_get(&format!("{ATT_KEY_PREFIX}{id}"))?;
     let blob = hex_decode(&raw)?;
     if blob.len() < 13 {
         return None;
@@ -889,8 +1014,8 @@ fn mqtt_publish_retained(topic: &str, payload: &[u8]) -> Vec<u8> {
     pkt
 }
 
-fn subscribe_topic(inner: &Rc<Inner>, topic: &str, packet_id: u16) {
-    let _ = send_raw(inner, &mqtt_subscribe(topic, packet_id));
+fn subscribe_topic(inner: &Rc<Inner>, topic: &str, packet_id: u16) -> bool {
+    send_raw(inner, &mqtt_subscribe(topic, packet_id))
 }
 
 fn publish_attachment(inner: &Rc<Inner>, id: &str, bytes: &[u8]) -> bool {
@@ -939,27 +1064,45 @@ fn handle_attachment(inner: &Rc<Inner>, id: &str, payload: &[u8]) {
         log_err(&format!("attachment {id} failed to decrypt"));
         return;
     };
-    save_att_blob(&inner.token_hex.get_untracked(), id, &plain);
+    if !save_att_blob(&inner.token_hex.get_untracked(), id, &plain) {
+        inner.storage_warning.set(Some(
+            "Browser storage full — attachment could not be saved locally.".into(),
+        ));
+    }
+    inner.requested_att.borrow_mut().remove(id);
     log_info(&format!("attachment {id} stored ({} bytes)", plain.len()));
 }
 
-/// Ask the broker for any attachment the incoming state references but this
-/// device does not hold yet.
+/// Ask the broker once per connection for any attachment the state references
+/// that this device does not hold yet.
 fn request_missing_attachments(inner: &Rc<Inner>) {
     let Some(keys) = inner.keys() else {
         return;
     };
     let token = inner.token_hex.get_untracked();
-    let mut wanted: Vec<String> = Vec::new();
-    for t in inner.todos.get_untracked() {
-        for a in &t.attachments {
-            if !a.id.is_empty() && !wanted.contains(&a.id) && load_att_blob(&token, &a.id).is_none() {
-                wanted.push(a.id.clone());
+    let mut to_subscribe: Vec<String> = Vec::new();
+    {
+        let mut requested = inner.requested_att.borrow_mut();
+        for t in inner.todos.get_untracked() {
+            if t.deleted {
+                continue;
+            }
+            for a in &t.attachments {
+                if a.id.is_empty() || requested.contains(&a.id) {
+                    continue;
+                }
+                if load_att_blob(&token, &a.id).is_none() {
+                    requested.insert(a.id.clone());
+                    to_subscribe.push(a.id.clone());
+                }
             }
         }
     }
-    for (i, id) in wanted.iter().enumerate() {
-        subscribe_topic(inner, &att_topic(&keys.room_hex, id), 10 + i as u16);
+    for id in to_subscribe {
+        let sub_id = inner.alloc_sub_id();
+        if !subscribe_topic(inner, &att_topic(&keys.room_hex, &id), sub_id) {
+            inner.requested_att.borrow_mut().remove(&id);
+        }
     }
 }
 
@@ -987,6 +1130,7 @@ fn handle_packet(inner: &Rc<Inner>, packet: &[u8], topic_sub: &str, gen: u64) {
                 inner.status.set("connected — waiting for peer".into());
             }
             schedule_sync_handshake(inner.clone(), gen);
+            request_missing_attachments(inner);
         }
         0x30 => {
             if let Some((msg_topic, payload)) = parse_publish(packet) {
@@ -1006,20 +1150,21 @@ pub struct SyncHandle {
     pub token_hex: RwSignal<String>,
     pub status: RwSignal<String>,
     pub pair_feedback: RwSignal<String>,
+    pub storage_warning: RwSignal<Option<String>>,
     pub epoch: RwSignal<u64>,
     pub broadcast_upsert: SendWrapper<Rc<dyn Fn(Vec<Todo>)>>,
     pub pair_with_token: SendWrapper<Rc<dyn Fn(String) -> bool>>,
     pub unpair_and_reset: SendWrapper<Rc<dyn Fn()>>,
-    /// (content id, raw bytes) -> store locally and publish to the att topic
-    pub upload_attachment: SendWrapper<Rc<dyn Fn(String, Vec<u8>)>>,
+    /// (content id, raw bytes) -> store locally, queue if offline, and publish to att topic
+    pub upload_attachment: SendWrapper<Rc<dyn Fn(String, Vec<u8>) -> bool>>,
+    /// Force an on-demand fetch for an attachment ID if not yet cached locally
+    pub fetch_attachment: SendWrapper<Rc<dyn Fn(String)>>,
 }
 
 pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
     let stored_token = ls_get(K_TOKEN).filter(|t| token_is_valid(t));
     let url_pair_token = consume_url_pair_token();
 
-    // Load any existing local encrypted todos under the prior stored token first
-    // so pairing via #pair=<token> preserves and merges local offline tasks.
     let mut initial_todos = stored_token
         .as_deref()
         .map(load_encrypted_todos)
@@ -1037,16 +1182,30 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         .or(stored_token)
         .unwrap_or_else(|| {
             let fresh = new_token_hex();
-            ls_set(K_TOKEN, &fresh);
+            let _ = ls_set(K_TOKEN, &fresh);
             fresh
         });
 
     if paired_on_boot {
-        ls_set(K_TOKEN, &token);
+        let _ = ls_set(K_TOKEN, &token);
         ls_del(K_SEEN);
     }
+
+    let pending_att_set: HashSet<String> = ls_get(K_PENDING_ATT)
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    gc_orphaned_attachments(&initial_todos, &pending_att_set);
+    let mut initial_storage_warning = None;
     if !initial_todos.is_empty() {
-        save_encrypted_todos(&token, &initial_todos);
+        if !save_encrypted_todos(&token, &initial_todos) {
+            initial_storage_warning = Some(
+                "Browser storage full — delete old tasks or attachments so changes save locally."
+                    .into(),
+            );
+        }
         todos.set(initial_todos);
     }
 
@@ -1058,7 +1217,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         .unwrap_or(0);
     let sender = ls_get(K_NODE).unwrap_or_else(|| {
         let id = hex_encode(&random_bytes(4));
-        ls_set(K_NODE, &id);
+        let _ = ls_set(K_NODE, &id);
         id
     });
     let last_seen: HashMap<String, u64> = if paired_on_boot {
@@ -1080,6 +1239,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
     } else {
         String::new()
     });
+    let storage_warning = RwSignal::new(initial_storage_warning);
     let peer_seen = RwSignal::new(false);
     let epoch_sig = RwSignal::new(epoch);
     let boot_dirty = paired_on_boot && !todos.get_untracked().is_empty();
@@ -1089,6 +1249,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         token_hex,
         status,
         pair_feedback,
+        storage_warning,
         peer_seen,
         epoch: epoch_sig,
         seq: Cell::new(seq),
@@ -1096,6 +1257,9 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         ws: RefCell::new(None),
         closures: RefCell::new(None),
         last_seen: RefCell::new(last_seen),
+        pending_att: RefCell::new(pending_att_set),
+        requested_att: RefCell::new(HashSet::new()),
+        next_sub_id: Cell::new(10),
         retry: Cell::new(0),
         broker_idx: Cell::new(0),
         generation: Cell::new(0),
@@ -1165,13 +1329,13 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
                 return true;
             }
             let current_todos = inner.todos.get_untracked();
-            ls_set(K_TOKEN, &token);
+            let _ = ls_set(K_TOKEN, &token);
             inner.token_hex.set(token);
             inner.peer_seen.set(false);
             inner.dirty.set(!current_todos.is_empty());
             inner.last_seen.borrow_mut().clear();
             inner.persist_seen();
-            inner.persist_todos(&current_todos);
+            let _ = inner.persist_todos(&current_todos);
             inner.retry.set(0);
             inner
                 .pair_feedback
@@ -1187,18 +1351,20 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         Rc::new(move || {
             let fresh = new_token_hex();
             let next_epoch = inner.epoch.get_untracked() + 1;
-            ls_set(K_TOKEN, &fresh);
-            ls_set(K_EPOCH, &next_epoch.to_string());
+            let _ = ls_set(K_TOKEN, &fresh);
+            let _ = ls_set(K_EPOCH, &next_epoch.to_string());
             ls_del(K_SEEN);
-            ls_set(K_SEQ, "0");
+            let _ = ls_set(K_SEQ, "0");
             inner.token_hex.set(fresh);
             inner.epoch.set(next_epoch);
             inner.seq.set(0);
             inner.peer_seen.set(false);
             inner.dirty.set(false);
             inner.last_seen.borrow_mut().clear();
+            inner.pending_att.borrow_mut().clear();
+            inner.persist_pending_att();
             inner.retry.set(0);
-            inner.persist_todos(&inner.todos.get_untracked());
+            let _ = inner.persist_todos(&inner.todos.get_untracked());
             inner
                 .pair_feedback
                 .set("Rotated to a new private token & room.".into());
@@ -1209,25 +1375,58 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
 
     let upload_attachment = {
         let inner = inner.clone();
-        Rc::new(move |id: String, bytes: Vec<u8>| {
-            save_att_blob(&inner.token_hex.get_untracked(), &id, &bytes);
+        Rc::new(move |id: String, bytes: Vec<u8>| -> bool {
+            let saved = save_att_blob(&inner.token_hex.get_untracked(), &id, &bytes);
+            if !saved {
+                inner.storage_warning.set(Some(
+                    "Browser storage full — attachment could not be saved locally.".into(),
+                ));
+                return false;
+            }
+            if inner.storage_warning.get_untracked().is_some() {
+                inner.storage_warning.set(None);
+            }
             let kb = bytes.len() as f64 / 1024.0;
             if publish_attachment(&inner, &id, &bytes) {
+                inner.pending_att.borrow_mut().remove(&id);
+                inner.persist_pending_att();
                 inner.status.set(format!("sent file ({kb:.0} KB)"));
             } else {
+                inner.pending_att.borrow_mut().insert(id);
+                inner.persist_pending_att();
                 inner.status.set("file saved here — will send when online".into());
             }
-        }) as Rc<dyn Fn(String, Vec<u8>)>
+            true
+        }) as Rc<dyn Fn(String, Vec<u8>) -> bool>
+    };
+
+    let fetch_attachment = {
+        let inner = inner.clone();
+        Rc::new(move |id: String| {
+            if id.is_empty() {
+                return;
+            }
+            let Some(keys) = inner.keys() else {
+                return;
+            };
+            inner.requested_att.borrow_mut().insert(id.clone());
+            let sub_id = inner.alloc_sub_id();
+            if !subscribe_topic(&inner, &att_topic(&keys.room_hex, &id), sub_id) {
+                inner.requested_att.borrow_mut().remove(&id);
+            }
+        }) as Rc<dyn Fn(String)>
     };
 
     SyncHandle {
         token_hex: inner.token_hex,
         status: inner.status,
         pair_feedback: inner.pair_feedback,
+        storage_warning: inner.storage_warning,
         epoch: inner.epoch,
         broadcast_upsert: SendWrapper::new(broadcast),
         pair_with_token: SendWrapper::new(pair),
         unpair_and_reset: SendWrapper::new(unpair),
         upload_attachment: SendWrapper::new(upload_attachment),
+        fetch_attachment: SendWrapper::new(fetch_attachment),
     }
 }

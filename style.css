@@ -767,3 +767,38 @@ footer {
   padding: 0.35rem 0;
   min-height: 2rem;
 }
+
+/* Storage quota alert & overdue highlighting */
+.quota-banner {
+  margin: 0 0 1rem;
+  padding: 0.65rem 0.9rem;
+  border-radius: var(--radius);
+  border: 1px solid #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 0.8125rem;
+}
+
+.todos li.overdue .row-more > summary {
+  color: #b91c1c;
+  font-weight: 600;
+}
+
+.due-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  .quota-banner {
+    border-color: #7f1d1d;
+    background: #1f1315;
+    color: #f87171;
+  }
+
+  .todos li.overdue .row-more > summary {
+    color: #f87171;
+  }
+}
