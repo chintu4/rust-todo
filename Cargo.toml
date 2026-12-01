@@ -38,6 +38,10 @@ web-sys = { version = "0.3.107", features = [
   "SubtleCrypto",
   "CryptoKey",
   "WebSocket",
+  "File",
+  "FileList",
+  "HtmlAnchorElement",
+  "HtmlElement",
 ] }
 
 [profile.release]

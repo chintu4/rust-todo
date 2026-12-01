@@ -3,6 +3,20 @@ use web_sys::window;
 
 const STORAGE_KEY: &str = "rust-todo.v1";
 
+/// Attachments are capped so the encrypted state stays inside a public MQTT
+/// broker's packet limit. Base64 inflates by 4/3, so 96 KB of file becomes
+/// about 128 KB on the wire — enough for a receipt, a photo, a small PDF.
+pub const MAX_ATTACH_BYTES: usize = 96 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub name: String,
+    pub mime: String,
+    pub size: u32,
+    /// base64 of the raw bytes; encrypted with the rest of the todo state
+    pub data: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Todo {
     pub id: u32,
@@ -15,6 +29,8 @@ pub struct Todo {
     /// Millisecond timestamp of the last change, used for last-write-wins.
     #[serde(default)]
     pub updated_at: f64,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 impl Todo {
@@ -25,6 +41,7 @@ impl Todo {
             completed: false,
             deleted: false,
             updated_at,
+            attachments: Vec::new(),
         }
     }
 }
@@ -63,6 +80,74 @@ impl Filter {
 /// highest id after a delete is fine.
 pub fn next_id(todos: &[Todo]) -> u32 {
     todos.iter().map(|t| t.id).max().unwrap_or(0) + 1
+}
+
+// ------------------------------------------------------------------- base64
+// Hand-rolled to avoid a dependency for one function.
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64[(triple >> 18) as usize & 0x3f] as char);
+        out.push(B64[(triple >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(triple >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[triple as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_value(c: u8) -> Option<u32> {
+    match c {
+        b'A'..=b'Z' => Some((c - b'A') as u32),
+        b'a'..=b'z' => Some((c - b'a') as u32 + 26),
+        b'0'..=b'9' => Some((c - b'0') as u32 + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for quad in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        let mut pad = 0usize;
+        for (i, &c) in quad.iter().enumerate() {
+            if c == b'=' {
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                vals[i] = b64_value(c)?;
+            }
+        }
+        let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((triple >> 16) as u8);
+        if pad < 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
 }
 
 fn storage() -> Option<web_sys::Storage> {

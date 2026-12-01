@@ -300,3 +300,54 @@ footer {
     scroll-behavior: auto !important;
   }
 }
+
+/* Attachments */
+.hidden-file {
+  display: none;
+}
+
+.todos li {
+  flex-wrap: wrap;
+}
+
+.attach-btn {
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0;
+  min-width: var(--tap);
+  min-height: var(--tap);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.attach-btn:hover {
+  color: var(--accent);
+}
+
+.chip {
+  display: inline-block;
+  max-width: 10rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  padding: 0.2rem 0.55rem;
+  margin: 0.15rem 0.35rem 0.15rem 0;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  text-decoration: none;
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}

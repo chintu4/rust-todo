@@ -13,6 +13,7 @@ pub fn App() -> impl IntoView {
     let draft = RwSignal::new(String::new());
     let pair_input = RwSignal::new(String::new());
     let copied = RwSignal::new(false);
+    let attach_target = RwSignal::new(None::<u32>);
 
     let sync = use_hardened_sync(todos);
     let broadcast_add = sync.broadcast_upsert.clone();
@@ -21,6 +22,18 @@ pub fn App() -> impl IntoView {
     let broadcast_clear = sync.broadcast_upsert.clone();
     let pair_fn = sync.pair_with_token.clone();
     let unpair_fn = sync.unpair_and_reset.clone();
+
+    // One hidden file input serves every row; the row button sets the target.
+    let open_picker = move |id: u32| {
+        attach_target.set(Some(id));
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(el) = doc.get_element_by_id("file-input") {
+                if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
+                    let _ = input.click();
+                }
+            }
+        }
+    };
 
     let add: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
         let text = draft.get().trim().to_string();
@@ -159,6 +172,22 @@ pub fn App() -> impl IntoView {
                     key=|item| (item.id, item.completed, item.updated_at.to_bits())
                     children=move |item| {
                         let id = item.id;
+                        let chips = item
+                            .attachments
+                            .iter()
+                            .map(|a| {
+                                let href = format!("data:{};base64,{}", a.mime, a.data);
+                                let name = a.name.clone();
+                                let label: String = if a.name.chars().count() > 18 {
+                                    a.name.chars().take(18).collect::<String>() + "…"
+                                } else {
+                                    a.name.clone()
+                                };
+                                view! {
+                                    <a class="chip" href=href download=name.clone() title=name>{label}</a>
+                                }
+                            })
+                            .collect_view();
                         let toggle_broadcast = broadcast_toggle.clone();
                         let delete_broadcast = broadcast_delete.clone();
                         view! {
@@ -190,6 +219,15 @@ pub fn App() -> impl IntoView {
                                     />
                                     <span>{item.text}</span>
                                 </label>
+                                {chips}
+                                <button
+                                    type="button"
+                                    class="attach-btn"
+                                    title="Attach a file"
+                                    on:click=move |_| open_picker(id)
+                                >
+                                    "📎"
+                                </button>
                                 <button
                                     type="button"
                                     class="delete"
@@ -244,6 +282,67 @@ pub fn App() -> impl IntoView {
                     "Clear completed"
                 </button>
             </footer>
+
+            <input
+                id="file-input"
+                type="file"
+                class="hidden-file"
+                on:change=move |_| {
+                    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return; };
+                    let Some(el) = doc.get_element_by_id("file-input") else { return; };
+                    let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() else { return; };
+                    let Some(files) = input.files() else { return; };
+                    let Some(file) = files.get(0) else { return; };
+                    let name = file.name();
+                    let mime = {
+                        let t = file.type_();
+                        if t.is_empty() { "application/octet-stream".to_string() } else { t }
+                    };
+                    let size = file.size() as u32;
+                    let target = attach_target.get_untracked();
+                    if (size as usize) > todo::MAX_ATTACH_BYTES {
+                        sync.status.set("file too large — 96 KB max".into());
+                        input.set_value("");
+                        return;
+                    }
+                    let promise = file.array_buffer();
+                    let broadcast = broadcast_add.clone();
+                    let todos_sig = todos;
+                    spawn_local(async move {
+                        let Ok(buf) = wasm_bindgen_futures::JsFuture::from(promise).await else {
+                            return;
+                        };
+                        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                        let att = todo::Attachment {
+                            name,
+                            mime,
+                            size,
+                            data: todo::b64_encode(&bytes),
+                        };
+                        let mut updated = None;
+                        todos_sig.update(|list| {
+                            if let Some(id) = target {
+                                if let Some(t) = list.iter_mut().find(|t| t.id == id) {
+                                    t.attachments.push(att);
+                                    t.updated_at = now_ms();
+                                    updated = Some(t.clone());
+                                    todo::save(list);
+                                }
+                            }
+                        });
+                        if let Some(t) = updated {
+                            (*broadcast)(vec![t]);
+                        }
+                        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                            if let Some(el) = doc.get_element_by_id("file-input") {
+                                if let Ok(i2) = el.dyn_into::<web_sys::HtmlInputElement>() {
+                                    i2.set_value("");
+                                }
+                            }
+                        }
+                    });
+                }
+            />
         </main>
     }
 }
