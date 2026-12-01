@@ -1,5 +1,9 @@
+use leptos::ev;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use wasm_bindgen::JsCast;
 
+use crate::sync::{now_ms, use_hardened_sync};
 use crate::todo::{self, Filter, Todo};
 
 #[component]
@@ -7,18 +11,48 @@ pub fn App() -> impl IntoView {
     let todos = RwSignal::new(todo::load());
     let filter = RwSignal::new(Filter::All);
     let draft = RwSignal::new(String::new());
+    let pair_input = RwSignal::new(String::new());
+    let copied = RwSignal::new(false);
+
+    let sync = use_hardened_sync(todos);
+    let broadcast_add = sync.broadcast_upsert.clone();
+    let broadcast_toggle = sync.broadcast_upsert.clone();
+    let broadcast_delete = sync.broadcast_upsert.clone();
+    let broadcast_clear = sync.broadcast_upsert.clone();
+    let pair_fn = sync.pair_with_token.clone();
+    let unpair_fn = sync.unpair_and_reset.clone();
 
     let add = move || {
         let text = draft.get().trim().to_string();
         if text.is_empty() {
             return;
         }
+        let ts = now_ms();
+        let mut created = None;
         todos.update(|list| {
             let id = todo::next_id(list);
-            list.push(Todo::new(id, text));
+            let item = Todo::new(id, text, ts);
+            created = Some(item.clone());
+            list.push(item);
             todo::save(list);
         });
         draft.set(String::new());
+        if let Some(item) = created {
+            broadcast_add(vec![item]);
+        }
+    };
+
+    let copy_token = move |_| {
+        let tok = sync.token_hex.get_untracked();
+        if let Some(win) = web_sys::window() {
+            let nav = win.navigator();
+            let clip = nav.clipboard();
+            let promise = clip.write_text(&tok);
+            spawn_local(async move {
+                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                copied.set(true);
+            });
+        }
     };
 
     let visible = Memo::new(move |_| {
@@ -30,12 +64,56 @@ pub fn App() -> impl IntoView {
             .collect::<Vec<Todo>>()
     });
 
-    let remaining = Memo::new(move |_| todos.get().iter().filter(|t| !t.completed).count());
+    let remaining = Memo::new(move |_| {
+        todos
+            .get()
+            .iter()
+            .filter(|t| !t.deleted && !t.completed)
+            .count()
+    });
 
     view! {
         <main class="app">
             <h1>"Rust Todo"</h1>
-            <p class="subtitle">"Leptos + WebAssembly. Saved in this browser."</p>
+            <p class="subtitle">
+                "Client-side AES-256-GCM + HKDF sync. "
+                {move || format!("{} · Epoch {}", sync.status.get(), sync.epoch.get())}
+            </p>
+
+            <section class="sync-panel" aria-label="Device pairing and privacy controls">
+                <div class="sync-row">
+                    <input
+                        type="password"
+                        readonly=true
+                        aria-label="256-bit pairing token"
+                        prop:value=move || sync.token_hex.get()
+                    />
+                    <button type="button" on:click=copy_token>
+                        {move || if copied.get() { "Copied" } else { "Copy Token" }}
+                    </button>
+                    <button type="button" on:click=move |_| unpair_fn()>
+                        "Rotate & Reset"
+                    </button>
+                </div>
+                <div class="sync-row">
+                    <input
+                        type="text"
+                        placeholder="Paste peer 256-bit token to pair..."
+                        prop:value=move || pair_input.get()
+                        on:input=move |ev| pair_input.set(event_target_value(&ev))
+                    />
+                    <button
+                        type="button"
+                        on:click=move |_| {
+                            let val = pair_input.get_untracked();
+                            pair_fn(val);
+                            pair_input.set(String::new());
+                        }
+                    >
+                        "Pair Device"
+                    </button>
+                </div>
+            </section>
 
             <div class="new-todo">
                 <input
@@ -43,13 +121,13 @@ pub fn App() -> impl IntoView {
                     placeholder="What needs doing?"
                     prop:value=move || draft.get()
                     on:input=move |ev| draft.set(event_target_value(&ev))
-                    on:keydown=move |ev| {
+                    on:keydown=move |ev: ev::KeyboardEvent| {
                         if ev.key() == "Enter" {
                             add();
                         }
                     }
                 />
-                <button class="add" on:click=move |_| add()>"Add"</button>
+                <button class="add" type="button" on:click=move |_| add()>"Add"</button>
             </div>
 
             <div class="filters">
@@ -58,6 +136,7 @@ pub fn App() -> impl IntoView {
                     .map(|f| {
                         view! {
                             <button
+                                type="button"
                                 class:active=move || filter.get() == f
                                 on:click=move |_| filter.set(f)
                             >
@@ -69,60 +148,91 @@ pub fn App() -> impl IntoView {
             </div>
 
             <ul class="todos">
-                {move || {
-                    visible
-                        .get()
-                        .into_iter()
-                        .map(|item| {
-                            let id = item.id;
-                            view! {
-                                <li class:completed=item.completed>
-                                    <label>
-                                        <input
-                                            type="checkbox"
-                                            prop:checked=item.completed
-                                            on:change=move |_| {
-                                                todos
-                                                    .update(|list| {
-                                                        if let Some(t) = list.iter_mut().find(|t| t.id == id) {
-                                                            t.completed = !t.completed;
-                                                            todo::save(list);
-                                                        }
-                                                    });
-                                            }
-                                        />
-                                        <span>{item.text}</span>
-                                    </label>
-                                    <button
-                                        class="delete"
-                                        title="Delete"
-                                        on:click=move |_| {
-                                            todos
-                                                .update(|list| {
-                                                    list.retain(|t| t.id != id);
+                <For
+                    each=move || visible.get()
+                    key=|item| (item.id, item.completed, item.updated_at.to_bits())
+                    children=move |item| {
+                        let id = item.id;
+                        let toggle_broadcast = broadcast_toggle.clone();
+                        let delete_broadcast = broadcast_delete.clone();
+                        view! {
+                            <li class:completed=item.completed>
+                                <label>
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=item.completed
+                                        on:change=move |ev| {
+                                            let checked = ev
+                                                .target()
+                                                .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                                .map(|el| el.checked())
+                                                .unwrap_or(!item.completed);
+                                            let ts = now_ms();
+                                            let mut changed_item = None;
+                                            todos.update(|list| {
+                                                if let Some(t) = list.iter_mut().find(|t| t.id == id) {
+                                                    t.completed = checked;
+                                                    t.updated_at = ts;
+                                                    changed_item = Some(t.clone());
                                                     todo::save(list);
-                                                });
+                                                }
+                                            });
+                                            if let Some(up) = changed_item {
+                                                toggle_broadcast(vec![up]);
+                                            }
                                         }
-                                    >
-                                        "×"
-                                    </button>
-                                </li>
-                            }
-                        })
-                        .collect_view()
-                }}
+                                    />
+                                    <span>{item.text}</span>
+                                </label>
+                                <button
+                                    type="button"
+                                    class="delete"
+                                    title="Delete"
+                                    on:click=move |_| {
+                                        let ts = now_ms();
+                                        let mut tombstones = Vec::new();
+                                        todos.update(|list| {
+                                            if let Some(t) = list.iter_mut().find(|t| t.id == id) {
+                                                t.deleted = true;
+                                                t.updated_at = ts;
+                                                tombstones.push(t.clone());
+                                                todo::save(list);
+                                            }
+                                        });
+                                        if !tombstones.is_empty() {
+                                            delete_broadcast(tombstones);
+                                        }
+                                    }
+                                >
+                                    "×"
+                                </button>
+                            </li>
+                        }
+                    }
+                />
             </ul>
 
             <footer>
                 <span>{move || format!("{} left", remaining.get())}</span>
                 <button
+                    type="button"
                     class="clear"
                     on:click=move |_| {
-                        todos
-                            .update(|list| {
-                                list.retain(|t| !t.completed);
-                                todo::save(list);
-                            });
+                        let ts = now_ms();
+                        let mut cleared = Vec::new();
+                        todos.update(|list| {
+                            for t in list.iter_mut() {
+                                if !t.deleted && t.completed {
+                                    t.deleted = true;
+                                    t.updated_at = ts;
+                                    cleared.push(t.clone());
+                                }
+                            }
+                            todo::save(list);
+                        });
+                        if !cleared.is_empty() {
+                            broadcast_clear(cleared);
+                        }
                     }
                 >
                     "Clear completed"
