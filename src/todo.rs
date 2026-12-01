@@ -19,6 +19,15 @@ pub struct Attachment {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Subtask {
+    #[serde(default)]
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Todo {
     /// Collision-resistant 64-bit random ID (16 hex chars) so concurrent offline
     /// edits across devices never collide during LWW merge.
@@ -34,6 +43,11 @@ pub struct Todo {
     pub updated_at: f64,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    /// Due date as YYYY-MM-DD, so it is timezone-free and sorts as text.
+    #[serde(default)]
+    pub due: Option<String>,
+    #[serde(default)]
+    pub subtasks: Vec<Subtask>,
 }
 
 impl Todo {
@@ -45,6 +59,8 @@ impl Todo {
             deleted: false,
             updated_at,
             attachments: Vec::new(),
+            due: None,
+            subtasks: Vec::new(),
         }
     }
 }

@@ -653,3 +653,115 @@ footer {
     width: 100%;
   }
 }
+
+/* Inline editing */
+.edit-input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: max(1rem, 16px);
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 0.3rem 0.5rem;
+  min-height: 2.25rem;
+}
+
+.task-text {
+  cursor: text;
+  border-bottom: 1px dashed transparent;
+}
+
+.task-text:hover {
+  border-bottom-color: var(--border);
+}
+
+/* Per-task extras: due date and subtasks */
+.row-more {
+  flex: 1 1 100%;
+  order: 4;
+}
+
+.row-more > summary {
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.75rem;
+  color: var(--muted);
+  padding: 0.2rem 0;
+  min-height: 1.75rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.row-more > summary::-webkit-details-marker {
+  display: none;
+}
+
+.row-more > summary::before {
+  content: "+";
+  font-weight: 700;
+}
+
+.row-more[open] > summary::before {
+  content: "\2212";
+}
+
+.row-more-body {
+  padding: 0.25rem 0 0.5rem;
+}
+
+.due-input {
+  font: inherit;
+  font-size: max(0.875rem, 16px);
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.3rem 0.5rem;
+  min-height: 2.25rem;
+}
+
+.subtasks {
+  list-style: none;
+  margin: 0.4rem 0 0;
+  padding: 0;
+}
+
+.subtasks .subtask {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0;
+  min-height: 2rem;
+  border: none;
+}
+
+.subtasks .subtask span {
+  font-size: 0.875rem;
+  color: var(--text);
+}
+
+.subtasks .subtask.done span {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.subtasks input[type="checkbox"] {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--accent);
+}
+
+.add-step input {
+  width: 100%;
+  font: inherit;
+  font-size: max(0.875rem, 16px);
+  color: var(--text);
+  background: transparent;
+  border: none;
+  border-bottom: 1px dashed var(--border);
+  padding: 0.35rem 0;
+  min-height: 2rem;
+}

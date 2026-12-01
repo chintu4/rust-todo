@@ -66,11 +66,14 @@ pub fn App() -> impl IntoView {
     let show_token = RwSignal::new(false);
     let attach_target = RwSignal::new(None::<String>);
     let pending_undo = RwSignal::new(None::<PendingUndo>);
+    let editing = RwSignal::new(None::<String>);
+    let edit_text = RwSignal::new(String::new());
     let undo_gen = RwSignal::new(0_u64);
 
     let sync = use_hardened_sync(todos);
     let broadcast_add = sync.broadcast_upsert.clone();
     let broadcast_undo = sync.broadcast_upsert.clone();
+    let broadcast_edit = sync.broadcast_upsert.clone();
     let broadcast_toggle = sync.broadcast_upsert.clone();
     let broadcast_delete = sync.broadcast_upsert.clone();
     let broadcast_clear = sync.broadcast_upsert.clone();
@@ -436,6 +439,44 @@ pub fn App() -> impl IntoView {
                         let id_delete = item.id.clone();
                         let toggle_broadcast = broadcast_toggle.clone();
                         let delete_broadcast = broadcast_delete.clone();
+                        let edit_broadcast = broadcast_edit.clone();
+                        let due_broadcast = broadcast_edit.clone();
+                        let step_broadcast = broadcast_edit.clone();
+                        let id_due = item.id.clone();
+                        let id_steps = item.id.clone();
+                        let id_due_sum = item.id.clone();
+                        let id_due_set = item.id.clone();
+                        let id_steps_toggle = item.id.clone();
+                        let id_steps_add = item.id.clone();
+                        let due_broadcast_set = broadcast_edit.clone();
+                        let step_add_broadcast = broadcast_edit.clone();
+
+                        let save_edit = {
+                            let broadcast = edit_broadcast.clone();
+                            let todos_sig = todos;
+                            move |id: String| {
+                                let text = edit_text.get_untracked().trim().to_string();
+                                editing.set(None);
+                                if text.is_empty() {
+                                    return;
+                                }
+                                let ts = now_ms();
+                                let mut updated = None;
+                                todos_sig
+                                    .update(|list| {
+                                        if let Some(t) = list.iter_mut().find(|t| t.id == id) {
+                                            t.text = text.clone();
+                                            t.updated_at = ts;
+                                            updated = Some(t.clone());
+                                        }
+                                    });
+                                if let Some(u) = updated {
+                                    (*broadcast)(vec![u]);
+                                }
+                            }
+                        };
+                        let save_edit_blur = save_edit.clone();
+                        let save_edit_key = save_edit.clone();
 
                         let is_completed = move || {
                             todos
@@ -479,16 +520,57 @@ pub fn App() -> impl IntoView {
                                             }
                                         }
                                     />
-                                    <span>
-                                        {move || {
-                                            todos
-                                                .get()
-                                                .iter()
-                                                .find(|t| t.id == id_text)
-                                                .map(|t| t.text.clone())
-                                                .unwrap_or_default()
-                                        }}
-                                    </span>
+                                    {move || {
+                                        let current = todos
+                                            .get()
+                                            .iter()
+                                            .find(|t| t.id == id_text)
+                                            .map(|t| t.text.clone())
+                                            .unwrap_or_default();
+                                        if editing.get().as_deref() == Some(id_text.as_str()) {
+                                            view! {
+                                                <input
+                                                    class="edit-input"
+                                                    prop:value=move || edit_text.get()
+                                                    on:input=move |ev| edit_text.set(event_target_value(&ev))
+                                                    on:blur={
+                                                        let f = save_edit_blur.clone();
+                                                        let id = id_text.clone();
+                                                        move |_| f(id.clone())
+                                                    }
+                                                    on:keydown={
+                                                        let f = save_edit_key.clone();
+                                                        let id = id_text.clone();
+                                                        move |ev: ev::KeyboardEvent| {
+                                                            if ev.key() == "Enter" {
+                                                                f(id.clone());
+                                                            } else if ev.key() == "Escape" {
+                                                                editing.set(None);
+                                                            }
+                                                        }
+                                                    }
+                                                />
+                                            }
+                                                .into_any()
+                                        } else {
+                                            view! {
+                                                <span
+                                                    class="task-text"
+                                                    title="Tap to edit"
+                                                    on:click={
+                                                        let id = id_text.clone();
+                                                        move |_| {
+                                                            edit_text.set(current.clone());
+                                                            editing.set(Some(id.clone()));
+                                                        }
+                                                    }
+                                                >
+                                                    {current}
+                                                </span>
+                                            }
+                                                .into_any()
+                                        }
+                                    }}
                                 </label>
                                 {move || {
                                     let atts = todos
@@ -523,6 +605,136 @@ pub fn App() -> impl IntoView {
                                         })
                                         .collect_view()
                                 }}
+                                <details class="row-more">
+                                    <summary>
+                                        {move || {
+                                            todos
+                                                .get()
+                                                .iter()
+                                                .find(|t| t.id == id_due_sum)
+                                                .and_then(|t| t.due.clone())
+                                                .map(|d| format!("Due {d}"))
+                                                .unwrap_or_else(|| "Due & steps".to_string())
+                                        }}
+                                    </summary>
+                                    <div class="row-more-body">
+                                        <input
+                                            type="date"
+                                            class="due-input"
+                                            aria-label="Due date"
+                                            prop:value=move || {
+                                                todos
+                                                    .get()
+                                                    .iter()
+                                                    .find(|t| t.id == id_due)
+                                                    .and_then(|t| t.due.clone())
+                                                    .unwrap_or_default()
+                                            }
+                                            on:change=move |ev| {
+                                                let raw = event_target_value(&ev);
+                                                let due = if raw.is_empty() { None } else { Some(raw) };
+                                                let ts = now_ms();
+                                                let mut updated = None;
+                                                todos
+                                                    .update(|list| {
+                                                        if let Some(t) = list.iter_mut().find(|t| t.id == id_due_set) {
+                                                            t.due = due.clone();
+                                                            t.updated_at = ts;
+                                                            updated = Some(t.clone());
+                                                        }
+                                                    });
+                                                if let Some(u) = updated {
+                                                    (*due_broadcast_set)(vec![u]);
+                                                }
+                                            }
+                                        />
+                                        <ul class="subtasks">
+                                            {move || {
+                                                let steps = todos
+                                                    .get()
+                                                    .iter()
+                                                    .find(|t| t.id == id_steps)
+                                                    .map(|t| t.subtasks.clone())
+                                                    .unwrap_or_default();
+                                                steps
+                                                    .into_iter()
+                                                    .map(|st| {
+                                                        let sid = st.id.clone();
+                                                        let b = step_broadcast.clone();
+                                                        let done = st.done;
+                                                        let text = st.text.clone();
+                                                        view! {
+                                                            <li class="subtask" class:done=done>
+                                                                <input
+                                                                    type="checkbox"
+                                                                    prop:checked=done
+                                                                    on:change=move |_| {
+                                                                        let ts = now_ms();
+                                                                        let mut updated = None;
+                                                                        todos
+                                                                            .update(|list| {
+                                                                                if let Some(t) = list.iter_mut().find(|t| t.id == id_steps_toggle) {
+                                                                                    if let Some(x) = t.subtasks.iter_mut().find(|x| x.id == sid) {
+                                                                                        x.done = !x.done;
+                                                                                    }
+                                                                                    t.updated_at = ts;
+                                                                                    updated = Some(t.clone());
+                                                                                }
+                                                                            });
+                                                                        if let Some(u) = updated {
+                                                                            (*b)(vec![u]);
+                                                                        }
+                                                                    }
+                                                                />
+                                                                <span>{text}</span>
+                                                            </li>
+                                                        }
+                                                    })
+                                                    .collect_view()
+                                            }}
+                                            <li class="add-step">
+                                                <input
+                                                    type="text"
+                                                    placeholder="Add a step…"
+                                                    on:keydown=move |ev: ev::KeyboardEvent| {
+                                                        if ev.key() != "Enter" {
+                                                            return;
+                                                        }
+                                                        let Some(el) = ev
+                                                            .target()
+                                                            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                                        else {
+                                                            return;
+                                                        };
+                                                        let text = el.value().trim().to_string();
+                                                        if text.is_empty() {
+                                                            return;
+                                                        }
+                                                        let ts = now_ms();
+                                                        let mut updated = None;
+                                                        todos
+                                                            .update(|list| {
+                                                                if let Some(t) = list.iter_mut().find(|t| t.id == id_steps_add) {
+                                                                    t.subtasks
+                                                                        .push(todo::Subtask {
+                                                                            id: todo::new_id(),
+                                                                            text: text.clone(),
+                                                                            done: false,
+                                                                        });
+                                                                    t.updated_at = ts;
+                                                                    updated = Some(t.clone());
+                                                                }
+                                                            });
+                                                        if let Some(u) = updated {
+                                                            (*step_add_broadcast)(vec![u]);
+                                                        }
+                                                        el.set_value("");
+                                                    }
+                                                />
+                                            </li>
+                                        </ul>
+                                    </div>
+                                </details>
                                 <button
                                     type="button"
                                     class="attach-btn"
