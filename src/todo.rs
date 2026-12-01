@@ -11,10 +11,16 @@ pub const MAX_ATTACH_BYTES: usize = 96 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
+    /// Content hash (16 hex). The bytes live in their own encrypted
+    /// localStorage entry and travel on a separate MQTT topic, so editing a
+    /// task never re-sends the file.
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub mime: String,
     pub size: u32,
-    /// base64 of the raw bytes; encrypted with the rest of the todo state
+    /// Legacy inline bytes from older builds; never written now.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data: String,
 }
 

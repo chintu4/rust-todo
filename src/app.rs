@@ -74,6 +74,7 @@ pub fn App() -> impl IntoView {
     let broadcast_add = sync.broadcast_upsert.clone();
     let broadcast_undo = sync.broadcast_upsert.clone();
     let broadcast_edit = sync.broadcast_upsert.clone();
+    let upload_attachment = sync.upload_attachment.clone();
     let broadcast_toggle = sync.broadcast_upsert.clone();
     let broadcast_delete = sync.broadcast_upsert.clone();
     let broadcast_clear = sync.broadcast_upsert.clone();
@@ -584,7 +585,10 @@ pub fn App() -> impl IntoView {
                                         .unwrap_or_default();
                                     atts.into_iter()
                                         .map(|a| {
-                                            let data = a.data.clone();
+                                            let att_id = a.id.clone();
+                                            let legacy = a.data.clone();
+                                            let token_sig = sync.token_hex;
+                                            let status_sig = sync.status;
                                             let mime = a.mime.clone();
                                             let name = a.name.clone();
                                             let label: String = if a.name.chars().count() > 18 {
@@ -599,7 +603,20 @@ pub fn App() -> impl IntoView {
                                                     class="chip"
                                                     title=title
                                                     on:click=move |_| {
-                                                        todo::preview_attachment(&data, &mime, &name);
+                                                        let b64 = if !legacy.is_empty() {
+                                                            Some(legacy.clone())
+                                                        } else {
+                                                            let token = token_sig.get_untracked();
+                                                            crate::sync::load_att_blob(&token, &att_id)
+                                                                .map(|b| todo::b64_encode(&b))
+                                                        };
+                                                        match b64 {
+                                                            Some(data) => todo::preview_attachment(&data, &mime, &name),
+                                                            None => {
+                                                                status_sig
+                                                                    .set("file not on this device yet — fetching".into());
+                                                            }
+                                                        }
                                                     }
                                                 >
                                                     {label}
@@ -910,6 +927,7 @@ pub fn App() -> impl IntoView {
                     }
                     let promise = file.array_buffer();
                     let broadcast = broadcast_add.clone();
+                    let upload_now = upload_attachment.clone();
                     let todos_sig = todos;
                     spawn_local(async move {
                         let Ok(buf) = wasm_bindgen_futures::JsFuture::from(promise).await else {
@@ -924,11 +942,14 @@ pub fn App() -> impl IntoView {
                             return;
                         };
                         let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                        let att_id = crate::sync::att_id(&bytes);
+                        (*upload_now)(att_id.clone(), bytes);
                         let att = todo::Attachment {
+                            id: att_id,
                             name,
                             mime,
                             size,
-                            data: todo::b64_encode(&bytes),
+                            data: String::new(),
                         };
                         let mut updated = None;
                         todos_sig.update(|list| {

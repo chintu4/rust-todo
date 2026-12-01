@@ -17,7 +17,7 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use hkdf::Hkdf;
 use leptos::prelude::*;
 use send_wrapper::SendWrapper;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{BinaryType, WebSocket};
@@ -721,39 +721,20 @@ fn connect(inner: Rc<Inner>) {
             return;
         };
         let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-        let Some(&first) = bytes.first() else {
-            return;
-        };
-        match first & 0xf0 {
-            0x20 => {
-                // CONNACK: check return code == 0x00, then SUBSCRIBE.
-                if bytes.get(3).copied() == Some(0x00) {
-                    log_info("broker accepted CONNECT — subscribing");
-                    let _ = send_raw(&inner_msg, &mqtt_subscribe(&topic_sub, 1));
-                } else {
-                    log_err("broker refused the MQTT CONNECT");
-                    inner_msg.status.set("broker refused connection".into());
-                    schedule_reconnect(inner_msg.clone());
-                }
+
+        // A WebSocket frame may carry several MQTT packets; walk them all.
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let mut len_pos = pos + 1;
+            let Some(remaining) = read_len(&bytes, &mut len_pos) else {
+                break;
+            };
+            let end = len_pos + remaining;
+            if end > bytes.len() {
+                break;
             }
-            0x90 => {
-                // SUBACK: channel is live -> start SyncReq retry handshake.
-                inner_msg.retry.set(0);
-                if inner_msg.peer_seen.get_untracked() {
-                    inner_msg.status.set("synced with peer (E2EE)".into());
-                } else {
-                    inner_msg.status.set("connected — waiting for peer".into());
-                }
-                schedule_sync_handshake(inner_msg.clone(), gen);
-            }
-            0x30 => {
-                if let Some((msg_topic, payload)) = parse_publish(&bytes) {
-                    if msg_topic == topic_sub {
-                        handle_publish(&inner_msg, &payload);
-                    }
-                }
-            }
-            _ => {}
+            handle_packet(&inner_msg, &bytes[pos..end], &topic_sub, gen);
+            pos = end;
         }
     });
 
@@ -825,6 +806,202 @@ fn start_ping(inner: Rc<Inner>) {
     *inner._ping_cb.borrow_mut() = Some(closure);
 }
 
+
+// --------------------------------------------------------- attachment blobs
+
+/// Content address: 16 hex chars of SHA-256 of the bytes, so identical files
+/// dedupe and the id binds the ciphertext to the content.
+pub fn att_id(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let digest = h.finalize();
+    hex_encode(&digest[..8])
+}
+
+fn att_topic(room_hex: &str, id: &str) -> String {
+    format!("{TOPIC_PREFIX}{room_hex}/att/{id}")
+}
+
+fn att_id_from_topic(topic: &str, room_topic: &str) -> Option<String> {
+    let id = topic.strip_prefix(room_topic)?.strip_prefix("/att/")?;
+    if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// Attachments live in their own localStorage entry, encrypted with the same
+/// storage key as the list, so a checkbox tap never re-serialises them.
+pub fn save_att_blob(token_hex: &str, id: &str, bytes: &[u8]) {
+    let Some(keys) = derive(token_hex) else {
+        return;
+    };
+    let iv = random_bytes(12);
+    let aad = format!("rust-todo.att.v2|{id}");
+    let Ok(cipher) = Aes256Gcm::new_from_slice(&keys.storage_key) else {
+        return;
+    };
+    let Ok(ct) = cipher.encrypt(
+        Nonce::from_slice(&iv),
+        Payload {
+            msg: bytes,
+            aad: aad.as_bytes(),
+        },
+    ) else {
+        return;
+    };
+    let mut blob = iv;
+    blob.extend_from_slice(&ct);
+    ls_set(&format!("rust-todo.v2.att.{id}"), &hex_encode(&blob));
+}
+
+pub fn load_att_blob(token_hex: &str, id: &str) -> Option<Vec<u8>> {
+    let keys = derive(token_hex)?;
+    let raw = ls_get(&format!("rust-todo.v2.att.{id}"))?;
+    let blob = hex_decode(&raw)?;
+    if blob.len() < 13 {
+        return None;
+    }
+    let (iv, ct) = blob.split_at(12);
+    let cipher = Aes256Gcm::new_from_slice(&keys.storage_key).ok()?;
+    let aad = format!("rust-todo.att.v2|{id}");
+    cipher
+        .decrypt(
+            Nonce::from_slice(iv),
+            Payload {
+                msg: ct,
+                aad: aad.as_bytes(),
+            },
+        )
+        .ok()
+}
+
+fn mqtt_publish_retained(topic: &str, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_str(&mut body, topic);
+    body.extend_from_slice(payload);
+    // 0x31: PUBLISH with the retain flag, so the broker holds the blob for a
+    // device that was asleep when it was uploaded.
+    let mut pkt = vec![0x31];
+    pkt.extend_from_slice(&encode_len(body.len()));
+    pkt.extend_from_slice(&body);
+    pkt
+}
+
+fn subscribe_topic(inner: &Rc<Inner>, topic: &str, packet_id: u16) {
+    let _ = send_raw(inner, &mqtt_subscribe(topic, packet_id));
+}
+
+fn publish_attachment(inner: &Rc<Inner>, id: &str, bytes: &[u8]) -> bool {
+    let Some(keys) = inner.keys() else {
+        return false;
+    };
+    let topic = att_topic(&keys.room_hex, id);
+    let iv = random_bytes(12);
+    let aad = format!("{}|att|{}", keys.room_hex, id);
+    let Ok(cipher) = Aes256Gcm::new_from_slice(&keys.net_key) else {
+        return false;
+    };
+    let Ok(ct) = cipher.encrypt(
+        Nonce::from_slice(&iv),
+        Payload {
+            msg: bytes,
+            aad: aad.as_bytes(),
+        },
+    ) else {
+        return false;
+    };
+    let mut blob = iv;
+    blob.extend_from_slice(&ct);
+    send_raw(inner, &mqtt_publish_retained(&topic, &blob))
+}
+
+fn handle_attachment(inner: &Rc<Inner>, id: &str, payload: &[u8]) {
+    let Some(keys) = inner.keys() else {
+        return;
+    };
+    if payload.len() < 13 {
+        return;
+    }
+    let (iv, ct) = payload.split_at(12);
+    let aad = format!("{}|att|{}", keys.room_hex, id);
+    let Ok(cipher) = Aes256Gcm::new_from_slice(&keys.net_key) else {
+        return;
+    };
+    let Ok(plain) = cipher.decrypt(
+        Nonce::from_slice(iv),
+        Payload {
+            msg: ct,
+            aad: aad.as_bytes(),
+        },
+    ) else {
+        log_err(&format!("attachment {id} failed to decrypt"));
+        return;
+    };
+    save_att_blob(&inner.token_hex.get_untracked(), id, &plain);
+    log_info(&format!("attachment {id} stored ({} bytes)", plain.len()));
+}
+
+/// Ask the broker for any attachment the incoming state references but this
+/// device does not hold yet.
+fn request_missing_attachments(inner: &Rc<Inner>) {
+    let Some(keys) = inner.keys() else {
+        return;
+    };
+    let token = inner.token_hex.get_untracked();
+    let mut wanted: Vec<String> = Vec::new();
+    for t in inner.todos.get_untracked() {
+        for a in &t.attachments {
+            if !a.id.is_empty() && !wanted.contains(&a.id) && load_att_blob(&token, &a.id).is_none() {
+                wanted.push(a.id.clone());
+            }
+        }
+    }
+    for (i, id) in wanted.iter().enumerate() {
+        subscribe_topic(inner, &att_topic(&keys.room_hex, id), 10 + i as u16);
+    }
+}
+
+/// One MQTT packet. Coalesced frames arrive here repeatedly.
+fn handle_packet(inner: &Rc<Inner>, packet: &[u8], topic_sub: &str, gen: u64) {
+    let Some(&first) = packet.first() else {
+        return;
+    };
+    match first & 0xf0 {
+        0x20 => {
+            if packet.get(3).copied() == Some(0x00) {
+                log_info("broker accepted CONNECT — subscribing");
+                let _ = send_raw(inner, &mqtt_subscribe(topic_sub, 1));
+            } else {
+                log_err("broker refused the MQTT CONNECT");
+                inner.status.set("broker refused connection".into());
+                schedule_reconnect(inner.clone());
+            }
+        }
+        0x90 => {
+            inner.retry.set(0);
+            if inner.peer_seen.get_untracked() {
+                inner.status.set("synced with peer (E2EE)".into());
+            } else {
+                inner.status.set("connected — waiting for peer".into());
+            }
+            schedule_sync_handshake(inner.clone(), gen);
+        }
+        0x30 => {
+            if let Some((msg_topic, payload)) = parse_publish(packet) {
+                if msg_topic == topic_sub {
+                    handle_publish(inner, &payload);
+                    request_missing_attachments(inner);
+                } else if let Some(id) = att_id_from_topic(&msg_topic, topic_sub) {
+                    handle_attachment(inner, &id, &payload);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub struct SyncHandle {
     pub token_hex: RwSignal<String>,
     pub status: RwSignal<String>,
@@ -833,6 +1010,8 @@ pub struct SyncHandle {
     pub broadcast_upsert: SendWrapper<Rc<dyn Fn(Vec<Todo>)>>,
     pub pair_with_token: SendWrapper<Rc<dyn Fn(String) -> bool>>,
     pub unpair_and_reset: SendWrapper<Rc<dyn Fn()>>,
+    /// (content id, raw bytes) -> store locally and publish to the att topic
+    pub upload_attachment: SendWrapper<Rc<dyn Fn(String, Vec<u8>)>>,
 }
 
 pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
@@ -1028,6 +1207,19 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         }) as Rc<dyn Fn()>
     };
 
+    let upload_attachment = {
+        let inner = inner.clone();
+        Rc::new(move |id: String, bytes: Vec<u8>| {
+            save_att_blob(&inner.token_hex.get_untracked(), &id, &bytes);
+            let kb = bytes.len() as f64 / 1024.0;
+            if publish_attachment(&inner, &id, &bytes) {
+                inner.status.set(format!("sent file ({kb:.0} KB)"));
+            } else {
+                inner.status.set("file saved here — will send when online".into());
+            }
+        }) as Rc<dyn Fn(String, Vec<u8>)>
+    };
+
     SyncHandle {
         token_hex: inner.token_hex,
         status: inner.status,
@@ -1036,5 +1228,6 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         broadcast_upsert: SendWrapper::new(broadcast),
         pair_with_token: SendWrapper::new(pair),
         unpair_and_reset: SendWrapper::new(unpair),
+        upload_attachment: SendWrapper::new(upload_attachment),
     }
 }
