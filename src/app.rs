@@ -650,6 +650,10 @@ pub fn App() -> impl IntoView {
                                         />
                                         <ul class="subtasks">
                                             {move || {
+                                                let toggle_id = id_steps_toggle.clone();
+                                                let step_b = step_broadcast.clone();
+                                                let add_b = step_add_broadcast.clone();
+                                                let add_id = id_steps_add.clone();
                                                 let steps = todos
                                                     .get()
                                                     .iter()
@@ -660,7 +664,8 @@ pub fn App() -> impl IntoView {
                                                     .into_iter()
                                                     .map(|st| {
                                                         let sid = st.id.clone();
-                                                        let b = step_broadcast.clone();
+                                                        let b = step_b.clone();
+                                                        let tid = toggle_id.clone();
                                                         let done = st.done;
                                                         let text = st.text.clone();
                                                         view! {
@@ -673,7 +678,7 @@ pub fn App() -> impl IntoView {
                                                                         let mut updated = None;
                                                                         todos
                                                                             .update(|list| {
-                                                                                if let Some(t) = list.iter_mut().find(|t| t.id == id_steps_toggle) {
+                                                                                if let Some(t) = list.iter_mut().find(|t| t.id == tid) {
                                                                                     if let Some(x) = t.subtasks.iter_mut().find(|x| x.id == sid) {
                                                                                         x.done = !x.done;
                                                                                     }
@@ -714,7 +719,7 @@ pub fn App() -> impl IntoView {
                                                         let mut updated = None;
                                                         todos
                                                             .update(|list| {
-                                                                if let Some(t) = list.iter_mut().find(|t| t.id == id_steps_add) {
+                                                                if let Some(t) = list.iter_mut().find(|t| t.id == add_id) {
                                                                     t.subtasks
                                                                         .push(todo::Subtask {
                                                                             id: todo::new_id(),
@@ -726,7 +731,7 @@ pub fn App() -> impl IntoView {
                                                                 }
                                                             });
                                                         if let Some(u) = updated {
-                                                            (*step_add_broadcast)(vec![u]);
+                                                            (*add_b)(vec![u]);
                                                         }
                                                         el.set_value("");
                                                     }
