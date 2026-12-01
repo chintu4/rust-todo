@@ -27,7 +27,7 @@ use leptos::prelude::*;
 use send_wrapper::SendWrapper;
 use sha2::Sha256;
 use wasm_bindgen::closure::Closure;
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsCast;
 use web_sys::{BinaryType, WebSocket};
 
 use crate::todo::{self, Todo};
