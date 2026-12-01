@@ -57,7 +57,6 @@ fn status_view(raw: &str) -> (&'static str, &'static str) {
 pub fn App() -> impl IntoView {
     let todos = RwSignal::new(Vec::<Todo>::new());
     let filter = RwSignal::new(Filter::All);
-    let sort_by_due = RwSignal::new(false);
     let draft = RwSignal::new(String::new());
     let pair_input = RwSignal::new(String::new());
     let copied = RwSignal::new(false);
@@ -76,7 +75,6 @@ pub fn App() -> impl IntoView {
     let broadcast_undo = sync.broadcast_upsert.clone();
     let broadcast_edit = sync.broadcast_upsert.clone();
     let upload_attachment = sync.upload_attachment.clone();
-    let fetch_attachment = sync.fetch_attachment.clone();
     let broadcast_toggle = sync.broadcast_upsert.clone();
     let broadcast_delete = sync.broadcast_upsert.clone();
     let broadcast_clear = sync.broadcast_upsert.clone();
@@ -154,6 +152,16 @@ pub fn App() -> impl IntoView {
         }
     };
 
+    {
+        let storage_err = sync.storage_error;
+        Effect::new(move |_| {
+            if let Some(msg) = storage_err.get() {
+                show_notice(msg);
+                storage_err.set(None);
+            }
+        });
+    }
+
     let copy_token = move |_| {
         let tok = sync.token_hex.get_untracked();
         if let Some(win) = web_sys::window() {
@@ -190,6 +198,7 @@ pub fn App() -> impl IntoView {
     let copy_link = move |_| {
         let tok = sync.token_hex.get_untracked();
         if let (Some(win), Some(url)) = (web_sys::window(), build_pair_url(&tok)) {
+            let clip = win.navigator().clipboard();
             let clip = win.navigator().clipboard();
             let promise = clip.write_text(&url);
             spawn_local(async move {
@@ -234,21 +243,23 @@ pub fn App() -> impl IntoView {
 
     let visible = Memo::new(move |_| {
         let current = filter.get();
-        let by_due = sort_by_due.get();
-        let today = todo::today_iso();
         let mut items: Vec<Todo> = todos
             .get()
             .into_iter()
-            .filter(|t| current.matches(t, &today))
+            .filter(|t| current.matches(t))
             .collect();
-        if by_due {
-            items.sort_by(|a, b| match (&a.due, &b.due) {
-                (Some(da), Some(db)) => da.cmp(db),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            });
-        }
+        items.sort_by(|a, b| {
+            let rank = |t: &Todo| -> (u8, &str) {
+                if t.completed {
+                    (2, t.due.as_deref().unwrap_or(""))
+                } else if let Some(ref d) = t.due {
+                    (0, d.as_str())
+                } else {
+                    (1, "")
+                }
+            };
+            rank(a).cmp(&rank(b))
+        });
         items
     });
 
@@ -257,15 +268,6 @@ pub fn App() -> impl IntoView {
             .get()
             .iter()
             .filter(|t| !t.deleted && !t.completed)
-            .count()
-    });
-
-    let overdue_count = Memo::new(move |_| {
-        let today = todo::today_iso();
-        todos
-            .get()
-            .iter()
-            .filter(|t| Filter::Overdue.matches(t, &today))
             .count()
     });
 
@@ -292,13 +294,6 @@ pub fn App() -> impl IntoView {
                 } else {
                     None
                 }
-            }}
-
-            {move || {
-                let warn = sync.storage_warning.get()?;
-                Some(view! {
-                    <p class="quota-banner" role="alert">{warn}</p>
-                })
             }}
 
             <details class="panel">
@@ -436,29 +431,11 @@ pub fn App() -> impl IntoView {
                                 class:active=move || filter.get() == f
                                 on:click=move |_| filter.set(f)
                             >
-                                {move || {
-                                    if f == Filter::Overdue {
-                                        let n = overdue_count.get();
-                                        if n > 0 {
-                                            format!("Overdue ({n})")
-                                        } else {
-                                            "Overdue".to_string()
-                                        }
-                                    } else {
-                                        f.label().to_string()
-                                    }
-                                }}
+                                {f.label()}
                             </button>
                         }
                     })
                     .collect_view()}
-                <button
-                    type="button"
-                    class:active=move || sort_by_due.get()
-                    on:click=move |_| sort_by_due.update(|v| *v = !*v)
-                >
-                    {move || if sort_by_due.get() { "Due ↑" } else { "Sort: Due" }}
-                </button>
             </div>
 
             <ul class="todos">
@@ -466,7 +443,7 @@ pub fn App() -> impl IntoView {
                     if visible.get().is_empty() {
                         Some(view! {
                             <li class="empty">
-                                "No tasks here."
+                                "No tasks yet. Type one above and press Enter."
                             </li>
                         })
                     } else {
@@ -478,7 +455,6 @@ pub fn App() -> impl IntoView {
                     key=|item| item.id.clone()
                     children=move |item| {
                         let id_completed = item.id.clone();
-                        let id_overdue = item.id.clone();
                         let id_checked = item.id.clone();
                         let id_text = item.id.clone();
                         let id_chips = item.id.clone();
@@ -489,16 +465,13 @@ pub fn App() -> impl IntoView {
                         let delete_broadcast = broadcast_delete.clone();
                         let edit_broadcast = broadcast_edit.clone();
                         let step_broadcast = broadcast_edit.clone();
-                        let fetch_att_chip = fetch_attachment.clone();
                         let id_due = item.id.clone();
                         let id_steps = item.id.clone();
                         let id_due_sum = item.id.clone();
                         let id_due_set = item.id.clone();
-                        let id_due_clear = item.id.clone();
                         let id_steps_toggle = item.id.clone();
                         let id_steps_add = item.id.clone();
                         let due_broadcast_set = broadcast_edit.clone();
-                        let due_broadcast_clear = broadcast_edit.clone();
                         let step_add_broadcast = broadcast_edit.clone();
 
                         let save_edit = {
@@ -528,6 +501,9 @@ pub fn App() -> impl IntoView {
                         let save_edit_blur = save_edit.clone();
                         let save_edit_key = save_edit.clone();
 
+                        let id_overdue = item.id.clone();
+                        let id_due_badge = item.id.clone();
+
                         let is_completed = move || {
                             todos
                                 .get()
@@ -543,7 +519,13 @@ pub fn App() -> impl IntoView {
                                 .get()
                                 .iter()
                                 .find(|t| t.id == id_overdue)
-                                .map(|t| Filter::Overdue.matches(t, &today))
+                                .map(|t| {
+                                    !t.completed
+                                        && t.due
+                                            .as_deref()
+                                            .map(|d| d < today.as_str())
+                                            .unwrap_or(false)
+                                })
                                 .unwrap_or(false)
                         };
 
@@ -594,16 +576,20 @@ pub fn App() -> impl IntoView {
                                                     class="edit-input"
                                                     prop:value=move || edit_text.get()
                                                     on:input=move |ev| edit_text.set(event_target_value(&ev))
-                                                    on:blur={\n                                                        let f = save_edit_blur.clone();
+                                                    on:blur={
+                                                        let f = save_edit_blur.clone();
                                                         let id = id_text.clone();
                                                         move |_| f(id.clone())
                                                     }
-                                                    on:keydown={\n                                                        let f = save_edit_key.clone();
+                                                    on:keydown={
+                                                        let f = save_edit_key.clone();
                                                         let id = id_text.clone();
                                                         move |ev: ev::KeyboardEvent| {
                                                             if ev.key() == "Enter" {
                                                                 f(id.clone());
                                                             } else if ev.key() == "Escape" {
+                                                                // clear first: the blur that follows the
+                                                                // unmount would otherwise save the edit
                                                                 edit_text.set(String::new());
                                                                 editing.set(None);
                                                             }
@@ -618,7 +604,8 @@ pub fn App() -> impl IntoView {
                                                 <span
                                                     class="task-text"
                                                     title="Tap to edit"
-                                                    on:click={\n                                                        let id = id_text.clone();
+                                                    on:click={
+                                                        let id = id_text.clone();
                                                         move |_| {
                                                             edit_text.set(for_click.clone());
                                                             editing.set(Some(id.clone()));
@@ -632,7 +619,6 @@ pub fn App() -> impl IntoView {
                                         }
                                     }}
                                 {move || {
-                                    let fetch_att = fetch_att_chip.clone();
                                     let atts = todos
                                         .get()
                                         .iter()
@@ -644,7 +630,7 @@ pub fn App() -> impl IntoView {
                                             let att_id = a.id.clone();
                                             let legacy = a.data.clone();
                                             let token_sig = sync.token_hex;
-                                            let fetch_now = fetch_att.clone();
+                                            let status_sig = sync.status;
                                             let mime = a.mime.clone();
                                             let name = a.name.clone();
                                             let label: String = if a.name.chars().count() > 18 {
@@ -669,8 +655,8 @@ pub fn App() -> impl IntoView {
                                                         match b64 {
                                                             Some(data) => todo::preview_attachment(&data, &mime, &name),
                                                             None => {
-                                                                (*fetch_now)(att_id.clone());
-                                                                show_notice("Fetching attachment from sync relay…".into());
+                                                                status_sig
+                                                                    .set("file not on this device yet — fetching".into());
                                                             }
                                                         }
                                                     }
@@ -681,90 +667,69 @@ pub fn App() -> impl IntoView {
                                         })
                                         .collect_view()
                                 }}
+                                {move || {
+                                    let today = todo::today_iso();
+                                    let info = todos
+                                        .get()
+                                        .iter()
+                                        .find(|t| t.id == id_due_badge)
+                                        .and_then(|t| {
+                                            t.due.clone().map(|d| (d, t.completed))
+                                        });
+                                    info.map(|(d, done)| {
+                                        let (cls, label) = if !done && d < today {
+                                            ("due-badge overdue", format!("Overdue · {d}"))
+                                        } else if !done && d == today {
+                                            ("due-badge today", "Due today".to_string())
+                                        } else {
+                                            ("due-badge", format!("Due {d}"))
+                                        };
+                                        view! { <span class=cls>{label}</span> }
+                                    })
+                                }}
                                 <details class="row-more">
                                     <summary>
                                         {move || {
-                                            let today = todo::today_iso();
                                             todos
                                                 .get()
                                                 .iter()
                                                 .find(|t| t.id == id_due_sum)
-                                                .map(|t| {
-                                                    let step_info = if t.subtasks.is_empty() {
-                                                        String::new()
-                                                    } else {
-                                                        let done = t.subtasks.iter().filter(|s| s.done).count();
-                                                        format!(" · {done}/{}", t.subtasks.len())
-                                                    };
-                                                    match &t.due {
-                                                        Some(d) if !t.completed && d.as_str() < today.as_str() => {
-                                                            format!("Overdue ({d}){step_info}")
-                                                        }
-                                                        Some(d) if d.as_str() == today.as_str() => {
-                                                            format!("Due today{step_info}")
-                                                        }
-                                                        Some(d) => format!("Due {d}{step_info}"),
-                                                        None => format!("Due & steps{step_info}"),
-                                                    }
-                                                })
+                                                .and_then(|t| t.due.clone())
+                                                .map(|d| format!("Due {d}"))
                                                 .unwrap_or_else(|| "Due & steps".to_string())
                                         }}
                                     </summary>
                                     <div class="row-more-body">
-                                        <div class="due-row">
-                                            <input
-                                                type="date"
-                                                class="due-input"
-                                                aria-label="Due date"
-                                                prop:value=move || {
-                                                    todos
-                                                        .get()
-                                                        .iter()
-                                                        .find(|t| t.id == id_due)
-                                                        .and_then(|t| t.due.clone())
-                                                        .unwrap_or_default()
-                                                }
-                                                on:change=move |ev| {
-                                                    let raw = event_target_value(&ev);
-                                                    let due = if raw.is_empty() { None } else { Some(raw) };
-                                                    let ts = now_ms();
-                                                    let mut updated = None;
-                                                    todos
-                                                        .update(|list| {
-                                                            if let Some(t) = list.iter_mut().find(|t| t.id == id_due_set) {
-                                                                t.due = due.clone();
-                                                                t.updated_at = ts;
-                                                                updated = Some(t.clone());
-                                                            }
-                                                        });
-                                                    if let Some(u) = updated {
-                                                        (*due_broadcast_set)(vec![u]);
-                                                    }
-                                                }
-                                            />
-                                            <button
-                                                type="button"
-                                                class="clear"
-                                                on:click=move |_| {
-                                                    let ts = now_ms();
-                                                    let mut updated = None;
-                                                    todos.update(|list| {
-                                                        if let Some(t) = list.iter_mut().find(|t| t.id == id_due_clear) {
-                                                            if t.due.is_some() {
-                                                                t.due = None;
-                                                                t.updated_at = ts;
-                                                                updated = Some(t.clone());
-                                                            }
+                                        <input
+                                            type="date"
+                                            class="due-input"
+                                            aria-label="Due date"
+                                            prop:value=move || {
+                                                todos
+                                                    .get()
+                                                    .iter()
+                                                    .find(|t| t.id == id_due)
+                                                    .and_then(|t| t.due.clone())
+                                                    .unwrap_or_default()
+                                            }
+                                            on:change=move |ev| {
+                                                let raw = event_target_value(&ev);
+                                                let due = if raw.is_empty() { None } else { Some(raw) };
+                                                let ts = now_ms();
+                                                let mut updated = None;
+                                                todos
+                                                    .update(|list| {
+                                                        if let Some(t) = list.iter_mut().find(|t| t.id == id_due_set) {
+                                                            t.due = due.clone();
+                                                            t.updated_at = ts;
+                                                            updated = Some(t.clone());
                                                         }
                                                     });
-                                                    if let Some(u) = updated {
-                                                        (*due_broadcast_clear)(vec![u]);
-                                                    }
+                                                if let Some(u) = updated {
+                                                    (*due_broadcast_set)(vec![u]);
                                                 }
-                                            >
-                                                "Clear date"
-                                            </button>
-                                        </div>
+                                            }
+                                        />
                                         <ul class="subtasks">
                                             {move || {
                                                 let toggle_id = id_steps_toggle.clone();
@@ -1041,7 +1006,6 @@ pub fn App() -> impl IntoView {
                         let bytes = js_sys::Uint8Array::new(&buf).to_vec();
                         let att_id = crate::sync::att_id(&bytes);
                         if !(*upload_now)(att_id.clone(), bytes) {
-                            show_notice("Storage full — could not save attachment".into());
                             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                                 if let Some(el) = doc.get_element_by_id("file-input") {
                                     if let Ok(i2) = el.dyn_into::<web_sys::HtmlInputElement>() {

@@ -76,27 +76,20 @@ pub enum Filter {
     All,
     Active,
     Completed,
-    Overdue,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 4] = [
-        Filter::All,
-        Filter::Active,
-        Filter::Completed,
-        Filter::Overdue,
-    ];
+    pub const ALL: [Filter; 3] = [Filter::All, Filter::Active, Filter::Completed];
 
     pub fn label(self) -> &'static str {
         match self {
             Filter::All => "All",
             Filter::Active => "To do",
             Filter::Completed => "Done",
-            Filter::Overdue => "Overdue",
         }
     }
 
-    pub fn matches(self, todo: &Todo, today: &str) -> bool {
+    pub fn matches(self, todo: &Todo) -> bool {
         if todo.deleted {
             return false;
         }
@@ -104,19 +97,11 @@ impl Filter {
             Filter::All => true,
             Filter::Active => !todo.completed,
             Filter::Completed => todo.completed,
-            Filter::Overdue => {
-                !todo.completed
-                    && todo
-                        .due
-                        .as_deref()
-                        .map(|d| !d.is_empty() && d < today)
-                        .unwrap_or(false)
-            }
         }
     }
 }
 
-/// Local YYYY-MM-DD string (timezone-adjusted so overdue matches the user's calendar).
+/// Local calendar date as `YYYY-MM-DD`, matching `<input type="date">` values.
 pub fn today_iso() -> String {
     let d = js_sys::Date::new_0();
     let y = d.get_full_year();
@@ -134,6 +119,9 @@ pub fn new_id() -> String {
             ok = crypto.get_random_values_with_u8_array(&mut buf).is_ok();
         }
     }
+    // Without CSPRNG every id would be "0000000000000000", and two tasks
+    // created in the same session would merge into one on every sync. Fall
+    // back to time mixed with Math.random rather than shipping duplicates.
     if !ok || buf.iter().all(|b| *b == 0) {
         let now = js_sys::Date::now() as u64;
         let rnd = (js_sys::Math::random() * 1e16) as u64;
@@ -149,6 +137,7 @@ pub fn new_id() -> String {
 }
 
 // ------------------------------------------------------------------- base64
+// Hand-rolled to avoid a dependency for one function.
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -175,6 +164,10 @@ pub fn b64_encode(data: &[u8]) -> String {
     out
 }
 
+/// Hand an attachment to the browser for preview. pwa.js owns the Blob and
+/// object-URL work; this only passes the base64 through, so the Rust side does
+/// not need web-sys Blob or Url bindings.
+#[allow(dead_code)]
 fn b64_value(c: u8) -> Option<u32> {
     match c {
         b'A'..=b'Z' => Some((c - b'A') as u32),

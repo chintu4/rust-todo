@@ -768,37 +768,48 @@ footer {
   min-height: 2rem;
 }
 
-/* Storage quota alert & overdue highlighting */
-.quota-banner {
-  margin: 0 0 1rem;
-  padding: 0.65rem 0.9rem;
-  border-radius: var(--radius);
-  border: 1px solid #fca5a5;
-  background: #fef2f2;
-  color: #b91c1c;
-  font-size: 0.8125rem;
+/* Due date badges & overdue row highlight */
+.todos li.overdue {
+  box-shadow: inset 3px 0 0 #dc2626;
 }
 
-.todos li.overdue .row-more > summary {
+.due-badge {
+  font-size: 0.75rem;
+  font-weight: 500;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  background: var(--bg);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.due-badge.today {
+  color: #a16207;
+  border-color: #fde68a;
+  background: #fefce8;
+}
+
+.due-badge.overdue {
   color: #b91c1c;
+  border-color: #fca5a5;
+  background: #fef2f2;
   font-weight: 600;
 }
 
-.due-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-}
-
 @media (prefers-color-scheme: dark) {
-  .quota-banner {
+  .todos li.overdue {
+    box-shadow: inset 3px 0 0 #f87171;
+  }
+  .due-badge.today {
+    color: #fbbf24;
+    border-color: #78350f;
+    background: #1c1917;
+  }
+  .due-badge.overdue {
+    color: #f87171;
     border-color: #7f1d1d;
     background: #1f1315;
-    color: #f87171;
-  }
-
-  .todos li.overdue .row-more > summary {
-    color: #f87171;
   }
 }
