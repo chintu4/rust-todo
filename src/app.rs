@@ -131,6 +131,7 @@ pub fn App() -> impl IntoView {
     let show_notice = move |msg: String| {
         let next = notice_gen.get_untracked().wrapping_add(1);
         notice_gen.set(next);
+        pending_undo.set(None);
         notice.set(Some(msg));
         let dismiss_cb = wasm_bindgen::closure::Closure::once_into_js(move || {
             if notice_gen.get_untracked() == next {
@@ -525,6 +526,7 @@ pub fn App() -> impl IntoView {
                                         if !tombstones.is_empty() {
                                             let next_gen = undo_gen.get_untracked().wrapping_add(1);
                                             undo_gen.set(next_gen);
+                                            notice.set(None);
                                             pending_undo.set(Some(PendingUndo {
                                                 gen: next_gen,
                                                 ids: tombstones.iter().map(|t| t.id.clone()).collect(),
@@ -564,6 +566,7 @@ pub fn App() -> impl IntoView {
                             let n = cleared.len();
                             let next_gen = undo_gen.get_untracked().wrapping_add(1);
                             undo_gen.set(next_gen);
+                            notice.set(None);
                             pending_undo.set(Some(PendingUndo {
                                 gen: next_gen,
                                 ids: cleared.iter().map(|t| t.id.clone()).collect(),
@@ -670,6 +673,14 @@ pub fn App() -> impl IntoView {
                     let todos_sig = todos;
                     spawn_local(async move {
                         let Ok(buf) = wasm_bindgen_futures::JsFuture::from(promise).await else {
+                            show_notice("Could not read file".into());
+                            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                                if let Some(el) = doc.get_element_by_id("file-input") {
+                                    if let Ok(i2) = el.dyn_into::<web_sys::HtmlInputElement>() {
+                                        i2.set_value("");
+                                    }
+                                }
+                            }
                             return;
                         };
                         let bytes = js_sys::Uint8Array::new(&buf).to_vec();

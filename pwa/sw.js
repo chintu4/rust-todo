@@ -8,7 +8,7 @@
  *   - everything else: network, then cache
  */
 
-const VERSION = "rust-todo-v4";
+const VERSION = "rust-todo-v5";
 const SHELL = [
   "/",
   "/index.html",
@@ -30,8 +30,8 @@ async function precacheShellAndHashedAssets(cache) {
     if (!res.ok) return;
     await cache.put("/index.html", res.clone());
     const html = await res.text();
-    const matches = html.matchAll(/(?:href|src)=["'](\/[^"'\s]+-[a-z0-9]{8,}\.(?:js|wasm|css))["']/gi);
-    const assets = [...new Set([...matches].map((m) => m[1]))];
+    const matches = html.matchAll(/(?:href|src)=["'](?:\.\/|\/)?([^"'\s]+-[a-z0-9]{8,}\.(?:js|wasm|css))["']/gi);
+    const assets = [...new Set([...matches].map((m) => "/" + m[1].replace(/^\/+/, "")))];
     if (assets.length > 0) {
       await cache.addAll(assets).catch(() => {});
     }
