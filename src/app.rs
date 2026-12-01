@@ -3,7 +3,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::JsCast;
 
-use crate::sync::{now_ms, use_hardened_sync};
+use crate::sync::{normalize_token_input, now_ms, token_is_valid, use_hardened_sync};
 use crate::todo::{self, Filter, Todo};
 
 #[component]
@@ -13,6 +13,7 @@ pub fn App() -> impl IntoView {
     let draft = RwSignal::new(String::new());
     let pair_input = RwSignal::new(String::new());
     let copied = RwSignal::new(false);
+    let show_token = RwSignal::new(false);
     let attach_target = RwSignal::new(None::<String>);
 
     let sync = use_hardened_sync(todos);
@@ -21,6 +22,8 @@ pub fn App() -> impl IntoView {
     let broadcast_delete = sync.broadcast_upsert.clone();
     let broadcast_clear = sync.broadcast_upsert.clone();
     let pair_fn = sync.pair_with_token.clone();
+    let pair_fn_input = sync.pair_with_token.clone();
+    let pair_fn_enter = sync.pair_with_token.clone();
     let unpair_fn = sync.unpair_and_reset.clone();
 
     // One hidden file input serves every row; the row button sets the target.
@@ -64,8 +67,18 @@ pub fn App() -> impl IntoView {
             let clip = nav.clipboard();
             let promise = clip.write_text(&tok);
             spawn_local(async move {
-                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-                copied.set(true);
+                match wasm_bindgen_futures::JsFuture::from(promise).await {
+                    Ok(_) => {
+                        copied.set(true);
+                        sync.pair_feedback
+                            .set("Token copied — paste it on your other device.".into());
+                    }
+                    Err(_) => {
+                        show_token.set(true);
+                        sync.pair_feedback
+                            .set("Clipboard blocked — copy the revealed token manually.".into());
+                    }
+                }
             });
         }
     };
@@ -98,11 +111,21 @@ pub fn App() -> impl IntoView {
             <section class="sync-panel" aria-label="Device pairing and privacy controls">
                 <div class="sync-row">
                     <input
-                        type="password"
+                        type=move || if show_token.get() { "text" } else { "password" }
                         readonly=true
                         aria-label="256-bit pairing token"
                         prop:value=move || sync.token_hex.get()
+                        on:click=move |ev| {
+                            if let Some(t) = ev.target() {
+                                if let Ok(el) = t.dyn_into::<web_sys::HtmlInputElement>() {
+                                    el.select();
+                                }
+                            }
+                        }
                     />
+                    <button type="button" on:click=move |_| show_token.update(|v| *v = !*v)>
+                        {move || if show_token.get() { "Hide" } else { "Show" }}
+                    </button>
                     <button type="button" on:click=copy_token>
                         {move || if copied.get() { "Copied" } else { "Copy Token" }}
                     </button>
@@ -113,21 +136,48 @@ pub fn App() -> impl IntoView {
                 <div class="sync-row">
                     <input
                         type="text"
-                        placeholder="Paste peer 256-bit token to pair..."
+                        placeholder="Paste peer 256-bit token (auto-pairs on valid 64 hex)..."
                         prop:value=move || pair_input.get()
-                        on:input=move |ev| pair_input.set(event_target_value(&ev))
+                        on:input=move |ev| {
+                            let val = event_target_value(&ev);
+                            let norm = normalize_token_input(&val);
+                            if token_is_valid(&norm) {
+                                if (*pair_fn_input)(norm) {
+                                    pair_input.set(String::new());
+                                }
+                            } else {
+                                pair_input.set(val);
+                            }
+                        }
+                        on:keydown=move |ev: ev::KeyboardEvent| {
+                            if ev.key() == "Enter" {
+                                let val = pair_input.get_untracked();
+                                if (*pair_fn_enter)(val) {
+                                    pair_input.set(String::new());
+                                }
+                            }
+                        }
                     />
                     <button
                         type="button"
                         on:click=move |_| {
                             let val = pair_input.get_untracked();
-                            (*pair_fn)(val);
-                            pair_input.set(String::new());
+                            if (*pair_fn)(val) {
+                                pair_input.set(String::new());
+                            }
                         }
                     >
                         "Pair Device"
                     </button>
                 </div>
+                {move || {
+                    let fb = sync.pair_feedback.get();
+                    if fb.is_empty() {
+                        None
+                    } else {
+                        Some(view! { <p class="subtitle">{fb}</p> })
+                    }
+                }}
             </section>
 
             <div class="new-todo">

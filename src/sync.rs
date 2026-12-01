@@ -107,7 +107,25 @@ fn new_token_hex() -> String {
     hex_encode(&random_bytes(32))
 }
 
-fn token_is_valid(token: &str) -> bool {
+/// Normalize pasted input: supports raw 64-hex strings, whitespace-wrapped strings,
+/// or URL fragments containing `#pair=<token>`.
+pub fn normalize_token_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let candidate = if let Some((_, after)) = trimmed.rsplit_once("#pair=") {
+        after
+    } else if let Some((_, after)) = trimmed.rsplit_once("pair=") {
+        after
+    } else {
+        trimmed
+    };
+    candidate
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
+pub fn token_is_valid(token: &str) -> bool {
     token.len() == 64 && hex_decode(token).is_some()
 }
 
@@ -179,7 +197,6 @@ fn load_encrypted_todos(token_hex: &str) -> Vec<Todo> {
             }
         }
     }
-    // Migrate legacy cleartext todos if present, then erase cleartext key.
     let legacy = todo::load_legacy();
     if !legacy.is_empty() {
         save_encrypted_todos(token_hex, &legacy);
@@ -219,6 +236,8 @@ struct Inner {
     todos: RwSignal<Vec<Todo>>,
     token_hex: RwSignal<String>,
     status: RwSignal<String>,
+    pair_feedback: RwSignal<String>,
+    peer_seen: RwSignal<bool>,
     epoch: RwSignal<u64>,
     seq: Cell<u64>,
     sender: String,
@@ -321,7 +340,7 @@ fn mqtt_connect(client_id: &str) -> Vec<u8> {
     push_str(&mut body, "MQTT");
     body.push(0x04); // protocol level 3.1.1
     body.push(0x02); // clean session
-    body.extend_from_slice(&45u16.to_be_bytes()); // keepalive
+    body.extend_from_slice(&30u16.to_be_bytes()); // 30s keepalive (pinged every 15s)
     body.extend_from_slice(&payload);
 
     let mut pkt = vec![0x10];
@@ -441,10 +460,40 @@ fn publish_state(inner: &Rc<Inner>) {
     inner.persist_todos(&items);
     if send_encrypted(inner, &SyncPayload::State(items)) {
         inner.dirty.set(false);
-        inner.status.set("synced (E2EE)".into());
+        if inner.peer_seen.get_untracked() {
+            inner.status.set("synced with peer (E2EE)".into());
+        } else {
+            inner.status.set("connected — waiting for peer".into());
+        }
     } else {
         inner.dirty.set(true);
         inner.status.set("offline — saved encrypted locally".into());
+    }
+}
+
+/// Retries SyncReq at +2.5s and +6s after SUBACK until a peer replies, so two
+/// devices pairing a few seconds apart always discover each other.
+fn schedule_sync_handshake(inner: Rc<Inner>, gen: u64) {
+    let _ = send_encrypted(&inner, &SyncPayload::SyncReq);
+    let items = inner.todos.get_untracked();
+    if inner.dirty.get() || !items.is_empty() {
+        if send_encrypted(&inner, &SyncPayload::State(items)) {
+            inner.dirty.set(false);
+        }
+    }
+
+    for delay_ms in [2_500i32, 6_000i32] {
+        let inner_retry = inner.clone();
+        schedule_after(delay_ms, move || {
+            if inner_retry.generation.get() != gen || inner_retry.peer_seen.get_untracked() {
+                return;
+            }
+            let _ = send_encrypted(&inner_retry, &SyncPayload::SyncReq);
+            let snap = inner_retry.todos.get_untracked();
+            if !snap.is_empty() {
+                let _ = send_encrypted(&inner_retry, &SyncPayload::State(snap));
+            }
+        });
     }
 }
 
@@ -496,13 +545,15 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
         return;
     };
 
+    let first_contact = !inner.peer_seen.get_untracked();
+    inner.peer_seen.set(true);
+    inner.pair_feedback.set(format!("Paired · peer {} active", wire.s));
+
     match sync_msg {
         SyncPayload::SyncReq => {
             let items = inner.todos.get_untracked();
-            if !items.is_empty() {
-                let _ = send_encrypted(inner, &SyncPayload::State(items));
-            }
-            inner.status.set("synced (E2EE)".into());
+            let _ = send_encrypted(inner, &SyncPayload::State(items));
+            inner.status.set("synced with peer (E2EE)".into());
         }
         SyncPayload::State(incoming) => {
             let cutoff = now_ms() - TOMBSTONE_TTL_MS;
@@ -528,7 +579,13 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
                 }
                 inner.persist_todos(list);
             });
-            inner.status.set("synced (E2EE)".into());
+            if first_contact {
+                let items = inner.todos.get_untracked();
+                if !items.is_empty() {
+                    let _ = send_encrypted(inner, &SyncPayload::State(items));
+                }
+            }
+            inner.status.set("synced with peer (E2EE)".into());
         }
     }
 }
@@ -620,16 +677,14 @@ fn connect(inner: Rc<Inner>) {
                 }
             }
             0x90 => {
-                // SUBACK: channel is live -> request peer snapshot and push local state.
+                // SUBACK: channel is live -> start SyncReq retry handshake.
                 inner_msg.retry.set(0);
-                let _ = send_encrypted(&inner_msg, &SyncPayload::SyncReq);
-                let items = inner_msg.todos.get_untracked();
-                if inner_msg.dirty.get() || !items.is_empty() {
-                    if send_encrypted(&inner_msg, &SyncPayload::State(items)) {
-                        inner_msg.dirty.set(false);
-                    }
+                if inner_msg.peer_seen.get_untracked() {
+                    inner_msg.status.set("synced with peer (E2EE)".into());
+                } else {
+                    inner_msg.status.set("connected — waiting for peer".into());
                 }
-                inner_msg.status.set("synced (E2EE)".into());
+                schedule_sync_handshake(inner_msg.clone(), gen);
             }
             0x30 => {
                 if let Some((msg_topic, payload)) = parse_publish(&bytes) {
@@ -692,6 +747,7 @@ fn ensure_connected(inner: &Rc<Inner>) {
     }
 }
 
+/// 15s keepalive ping prevents public MQTT brokers from dropping idle WSS tabs.
 fn start_ping(inner: Rc<Inner>) {
     let inner_ping = inner.clone();
     let closure = Closure::<dyn FnMut()>::new(move || {
@@ -702,7 +758,7 @@ fn start_ping(inner: Rc<Inner>) {
     if let Some(win) = web_sys::window() {
         let _ = win.set_interval_with_callback_and_timeout_and_arguments_0(
             closure.as_ref().unchecked_ref(),
-            30_000,
+            15_000,
         );
     }
     *inner._ping_cb.borrow_mut() = Some(closure);
@@ -711,9 +767,10 @@ fn start_ping(inner: Rc<Inner>) {
 pub struct SyncHandle {
     pub token_hex: RwSignal<String>,
     pub status: RwSignal<String>,
+    pub pair_feedback: RwSignal<String>,
     pub epoch: RwSignal<u64>,
     pub broadcast_upsert: SendWrapper<Rc<dyn Fn(Vec<Todo>)>>,
-    pub pair_with_token: SendWrapper<Rc<dyn Fn(String)>>,
+    pub pair_with_token: SendWrapper<Rc<dyn Fn(String) -> bool>>,
     pub unpair_and_reset: SendWrapper<Rc<dyn Fn()>>,
 }
 
@@ -747,12 +804,16 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
 
     let token_hex = RwSignal::new(token);
     let status = RwSignal::new("connecting...".to_string());
+    let pair_feedback = RwSignal::new(String::new());
+    let peer_seen = RwSignal::new(false);
     let epoch_sig = RwSignal::new(epoch);
 
     let inner = Rc::new(Inner {
         todos,
         token_hex,
         status,
+        pair_feedback,
+        peer_seen,
         epoch: epoch_sig,
         seq: Cell::new(seq),
         sender,
@@ -808,21 +869,39 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
 
     let pair = {
         let inner = inner.clone();
-        Rc::new(move |token: String| {
-            let token = token.trim().to_lowercase();
+        Rc::new(move |raw_input: String| -> bool {
+            let token = normalize_token_input(&raw_input);
             if !token_is_valid(&token) {
-                inner.status.set("token must be 64 hex chars".into());
-                return;
+                let len = token.len();
+                let msg = if len == 0 {
+                    "Paste a 64-character hex token first.".to_string()
+                } else {
+                    format!("Invalid token: expected 64 hex chars (got {len}).")
+                };
+                inner.pair_feedback.set(msg);
+                return false;
+            }
+            if token == inner.token_hex.get_untracked() {
+                inner
+                    .pair_feedback
+                    .set("Already using this token — requesting sync...".into());
+                ensure_connected(&inner);
+                return true;
             }
             ls_set(K_TOKEN, &token);
             inner.token_hex.set(token);
+            inner.peer_seen.set(false);
             inner.last_seen.borrow_mut().clear();
             inner.persist_seen();
             inner.persist_todos(&inner.todos.get_untracked());
             inner.retry.set(0);
-            inner.status.set("paired — syncing".into());
+            inner
+                .pair_feedback
+                .set("Token applied — connecting to room...".into());
+            inner.status.set("connecting to paired room...".into());
             connect(inner.clone());
-        }) as Rc<dyn Fn(String)>
+            true
+        }) as Rc<dyn Fn(String) -> bool>
     };
 
     let unpair = {
@@ -837,9 +916,13 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
             inner.token_hex.set(fresh);
             inner.epoch.set(next_epoch);
             inner.seq.set(0);
+            inner.peer_seen.set(false);
             inner.last_seen.borrow_mut().clear();
             inner.retry.set(0);
             inner.persist_todos(&inner.todos.get_untracked());
+            inner
+                .pair_feedback
+                .set("Rotated to a new private token & room.".into());
             inner.status.set("rotated — new private room".into());
             connect(inner.clone());
         }) as Rc<dyn Fn()>
@@ -848,6 +931,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
     SyncHandle {
         token_hex: inner.token_hex,
         status: inner.status,
+        pair_feedback: inner.pair_feedback,
         epoch: inner.epoch,
         broadcast_upsert: SendWrapper::new(broadcast),
         pair_with_token: SendWrapper::new(pair),
