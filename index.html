@@ -6,7 +6,12 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#14161a" media="(prefers-color-scheme: dark)" />
-    <title>Rust Todo</title>
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss://broker.emqx.io:8084; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none';"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <title>Rust Todo — Private Sync</title>
     <link data-trunk rel="css" href="style.css" />
     <link data-trunk rel="rust" />
   </head>
