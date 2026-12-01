@@ -6,6 +6,39 @@ use wasm_bindgen::JsCast;
 use crate::sync::{normalize_token_input, now_ms, token_is_valid, use_hardened_sync};
 use crate::todo::{self, Filter, Todo};
 
+/// A deletion we can still take back. Rows stay in the list as tombstones, so
+/// undo is just flipping `deleted` back and bumping the timestamp.
+#[derive(Clone, Debug)]
+struct PendingUndo {
+    ids: Vec<String>,
+    label: String,
+}
+
+thread_local! {
+    static UNDO_TIMERS: std::cell::RefCell<Vec<wasm_bindgen::closure::Closure<dyn FnMut()>>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Auto-dismiss the undo bar after a few seconds.
+fn schedule_undo_expiry(pending: RwSignal<Option<PendingUndo>>) {
+    let closure = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+        pending.set(None);
+    });
+    if let Some(win) = web_sys::window() {
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+            closure.as_ref().unchecked_ref(),
+            7000,
+        );
+    }
+    UNDO_TIMERS.with(|t| {
+        let mut t = t.borrow_mut();
+        t.push(closure);
+        if t.len() > 8 {
+            t.remove(0);
+        }
+    });
+}
+
 /// Translate the sync engine's internal status into something a person can
 /// read at a glance. The raw string is still logged to the console.
 fn status_view(raw: &str) -> (&'static str, &'static str) {
@@ -36,6 +69,7 @@ pub fn App() -> impl IntoView {
     let copied = RwSignal::new(false);
     let show_token = RwSignal::new(false);
     let attach_target = RwSignal::new(None::<String>);
+    let pending_undo = RwSignal::new(None::<PendingUndo>);
 
     let sync = use_hardened_sync(todos);
     let broadcast_add = sync.broadcast_upsert.clone();
@@ -127,7 +161,6 @@ pub fn App() -> impl IntoView {
                         }
                     }
                 });
-            }
         }
     };
 
@@ -144,7 +177,6 @@ pub fn App() -> impl IntoView {
                         let _ = loc.set_hash("");
                     }
                 }
-            }
         }
     }
 
@@ -436,6 +468,14 @@ pub fn App() -> impl IntoView {
                                             }
                                         });
                                         if !tombstones.is_empty() {
+                                            pending_undo
+                                                .set(
+                                                    Some(PendingUndo {
+                                                        ids: tombstones.iter().map(|t| t.id.clone()).collect(),
+                                                        label: "Task deleted".to_string(),
+                                                    }),
+                                                );
+                                            schedule_undo_expiry(pending_undo);
                                             (*delete_broadcast)(tombstones);
                                         }
                                     }
@@ -466,6 +506,19 @@ pub fn App() -> impl IntoView {
                             }
                         });
                         if !cleared.is_empty() {
+                            let n = cleared.len();
+                            pending_undo
+                                .set(
+                                    Some(PendingUndo {
+                                        ids: cleared.iter().map(|t| t.id.clone()).collect(),
+                                        label: if n == 1 {
+                                            "1 task cleared".to_string()
+                                        } else {
+                                            format!("{n} tasks cleared")
+                                        },
+                                    }),
+                                );
+                            schedule_undo_expiry(pending_undo);
                             (*broadcast_clear)(cleared);
                         }
                     }
@@ -473,6 +526,51 @@ pub fn App() -> impl IntoView {
                     "Clear completed"
                 </button>
             </footer>
+
+            {move || {
+                let Some(p) = pending_undo.get() else { return None };
+                let broadcast = broadcast_add.clone();
+                let todos_sig = todos;
+                Some(view! {
+                    <div class="toast" role="status" aria-live="polite">
+                        <span class="toast-text">{p.label.clone()}</span>
+                        <button
+                            type="button"
+                            class="toast-undo"
+                            on:click=move |_| {
+                                let Some(cur) = pending_undo.get_untracked() else { return };
+                                let ts = now_ms();
+                                let mut restored = Vec::new();
+                                todos_sig
+                                    .update(|list| {
+                                        for t in list.iter_mut() {
+                                            if cur.ids.iter().any(|id| id == &t.id) {
+                                                t.deleted = false;
+                                                t.updated_at = ts;
+                                                restored.push(t.clone());
+                                            }
+                                        }
+                                        todo::save(list);
+                                    });
+                                if !restored.is_empty() {
+                                    (*broadcast)(restored);
+                                }
+                                pending_undo.set(None);
+                            }
+                        >
+                            "Undo"
+                        </button>
+                        <button
+                            type="button"
+                            class="toast-close"
+                            aria-label="Dismiss"
+                            on:click=move |_| pending_undo.set(None)
+                        >
+                            "×"
+                        </button>
+                    </div>
+                })
+            }}
 
             <input
                 id="file-input"
