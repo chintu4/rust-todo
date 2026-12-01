@@ -440,7 +440,6 @@ pub fn App() -> impl IntoView {
                         let toggle_broadcast = broadcast_toggle.clone();
                         let delete_broadcast = broadcast_delete.clone();
                         let edit_broadcast = broadcast_edit.clone();
-                        let due_broadcast = broadcast_edit.clone();
                         let step_broadcast = broadcast_edit.clone();
                         let id_due = item.id.clone();
                         let id_steps = item.id.clone();
@@ -520,7 +519,8 @@ pub fn App() -> impl IntoView {
                                             }
                                         }
                                     />
-                                    {move || {
+                                </label>
+                                {move || {
                                         let current = todos
                                             .get()
                                             .iter()
@@ -545,6 +545,9 @@ pub fn App() -> impl IntoView {
                                                             if ev.key() == "Enter" {
                                                                 f(id.clone());
                                                             } else if ev.key() == "Escape" {
+                                                                // clear first: the blur that follows the
+                                                                // unmount would otherwise save the edit
+                                                                edit_text.set(String::new());
                                                                 editing.set(None);
                                                             }
                                                         }
@@ -572,7 +575,6 @@ pub fn App() -> impl IntoView {
                                                 .into_any()
                                         }
                                     }}
-                                </label>
                                 {move || {
                                     let atts = todos
                                         .get()

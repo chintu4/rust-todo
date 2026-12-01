@@ -169,7 +169,7 @@ button:focus-visible {
 }
 
 .todos label {
-  flex: 1;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 0.65rem;
@@ -595,7 +595,7 @@ footer {
 
 /* When a row has an attachment, give the text the full width and let the
    chip sit on its own line instead of squeezing the title into a column. */
-.todos li:has(.chip) label {
+.todos li:has(.chip) .task-text {
   flex: 1 1 100%;
 }
 
@@ -669,6 +669,8 @@ footer {
 }
 
 .task-text {
+  flex: 1 1 auto;
+  min-width: 0;
   cursor: text;
   border-bottom: 1px dashed transparent;
 }
