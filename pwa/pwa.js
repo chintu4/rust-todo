@@ -1,5 +1,30 @@
 // Service worker registration, kept in its own file so the CSP can stay
 // strict: script-src 'self' with no 'unsafe-inline'.
+
+// Error surfacing runs first and outside the service-worker guard, so nothing
+// fails silently. securitypolicyviolation is the one that would have caught
+// the blank page immediately.
+window.addEventListener("error", function (e) {
+  console.error(
+    "[rust-todo] uncaught error:",
+    e.message || e.error || "(no message)",
+    e.filename ? e.filename + ":" + e.lineno : "",
+  );
+});
+
+window.addEventListener("unhandledrejection", function (e) {
+  console.error("[rust-todo] unhandled promise rejection:", e.reason);
+});
+
+document.addEventListener("securitypolicyviolation", function (e) {
+  console.error(
+    "[rust-todo] CSP blocked:",
+    e.violatedDirective,
+    e.blockedURI,
+    e.sourceFile ? e.sourceFile + ":" + e.lineNumber : "",
+  );
+});
+
 (function () {
   if (!("serviceWorker" in navigator)) return;
 

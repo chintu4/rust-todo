@@ -24,6 +24,18 @@ use web_sys::{BinaryType, WebSocket};
 
 use crate::todo::{self, Todo};
 
+// ------------------------------------------------------------- diagnostics
+
+/// Anything that fails silently should leave a line in the console, so a
+/// blank page or a dead button always has an explanation somewhere.
+pub fn log_info(msg: &str) {
+    web_sys::console::log_1(&format!("[rust-todo] {msg}").into());
+}
+
+pub fn log_err(msg: &str) {
+    web_sys::console::error_1(&format!("[rust-todo] {msg}").into());
+}
+
 const BROKERS: &[&str] = &[
     "wss://broker.emqx.io:8084/mqtt",
     "wss://broker.hivemq.com:8884/mqtt",
@@ -437,6 +449,7 @@ fn send_encrypted(inner: &Rc<Inner>, msg: &SyncPayload) -> bool {
             aad: aad.as_bytes(),
         },
     ) else {
+        log_err("encrypt failed: AES-GCM rejected the payload");
         inner.status.set("encrypt failed".into());
         return false;
     };
@@ -517,6 +530,7 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
 
     let aad = format!("{}|{}|{}|{}", keys.room_hex, wire.e, wire.s, wire.q);
     let Ok(cipher) = Aes256Gcm::new_from_slice(&keys.net_key) else {
+        log_err("decrypt failed: room key has the wrong length");
         return;
     };
     let Ok(plain) = cipher.decrypt(
@@ -526,9 +540,12 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
             aad: aad.as_bytes(),
         },
     ) else {
+        log_err(&format!(
+            "decrypt failed for sender {} seq {} — wrong token, or a tampered frame",
+            wire.s, wire.q
+        ));
         return;
     };
-
     // Replay check only after AEAD authentication succeeds so unauthenticated
     // noise packets on a public topic cannot poison sequence counters.
     {
@@ -636,6 +653,7 @@ fn connect(inner: Rc<Inner>) {
     let ws = match WebSocket::new_with_str(broker, "mqtt") {
         Ok(ws) => ws,
         Err(_) => {
+            log_err(&format!("cannot open socket to {broker}"));
             inner.status.set("socket blocked".into());
             schedule_reconnect(inner);
             return;
@@ -672,6 +690,7 @@ fn connect(inner: Rc<Inner>) {
                 if bytes.get(3).copied() == Some(0x00) {
                     let _ = send_raw(&inner_msg, &mqtt_subscribe(&topic_sub, 1));
                 } else {
+                    log_err("broker refused the MQTT CONNECT");
                     inner_msg.status.set("broker refused connection".into());
                     schedule_reconnect(inner_msg.clone());
                 }
@@ -712,6 +731,7 @@ fn connect(inner: Rc<Inner>) {
             return;
         }
         inner_err.status.set("relay error".into());
+        log_err("websocket error — reconnect scheduled");
     });
 
     ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
