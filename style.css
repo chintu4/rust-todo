@@ -351,3 +351,20 @@ footer {
   border-color: var(--accent);
   color: var(--text);
 }
+
+/* Boot state: visible only until the WASM mounts */
+#boot,
+.boot-error {
+  margin: 3rem auto;
+  max-width: 32rem;
+  padding: 0 1rem;
+  text-align: center;
+  color: var(--muted);
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+}
+
+.boot-error {
+  color: var(--accent);
+}
