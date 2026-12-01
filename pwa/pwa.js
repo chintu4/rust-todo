@@ -25,6 +25,51 @@ document.addEventListener("securitypolicyviolation", function (e) {
   );
 });
 
+// In-page preview: turn a base64 attachment into a Blob URL and open it. The
+// browser renders images, PDF, video, audio and text natively; anything else
+// downloads instead of showing a broken tab.
+window.rustTodoPreview = function (b64, mime, name) {
+  try {
+    var bin = atob(b64);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    var blob = new Blob([bytes], { type: mime || "application/octet-stream" });
+    var url = URL.createObjectURL(blob);
+
+    var previewable =
+      /^image\//.test(mime) ||
+      /^video\//.test(mime) ||
+      /^audio\//.test(mime) ||
+      /^text\//.test(mime) ||
+      mime === "application/pdf" ||
+      mime === "application/json";
+
+    if (previewable) {
+      var win = window.open(url, "_blank");
+      if (!win) {
+        var a = document.createElement("a");
+        a.href = url;
+        a.download = name || "file";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    } else {
+      var d = document.createElement("a");
+      d.href = url;
+      d.download = name || "file";
+      document.body.appendChild(d);
+      d.click();
+      d.remove();
+    }
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 60000);
+  } catch (e) {
+    console.error("[rust-todo] preview failed:", e);
+  }
+};
+
 (function () {
   if (!("serviceWorker" in navigator)) return;
 

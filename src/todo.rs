@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use wasm_bindgen::JsCast;
 use web_sys::window;
 
 const STORAGE_KEY: &str = "rust-todo.v1";
@@ -164,6 +165,26 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Hand an attachment to the browser for preview. pwa.js owns the Blob and
+/// object-URL work; this only passes the base64 through, so the Rust side does
+/// not need web-sys Blob or Url bindings.
+pub fn preview_attachment(b64: &str, mime: &str, name: &str) {
+    let global = js_sys::global();
+    let Ok(f) = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("rustTodoPreview"))
+    else {
+        return;
+    };
+    let Ok(func) = f.dyn_into::<js_sys::Function>() else {
+        return;
+    };
+    let _ = func.call3(
+        &wasm_bindgen::JsValue::NULL,
+        &wasm_bindgen::JsValue::from_str(b64),
+        &wasm_bindgen::JsValue::from_str(mime),
+        &wasm_bindgen::JsValue::from_str(name),
+    );
 }
 
 fn storage() -> Option<web_sys::Storage> {

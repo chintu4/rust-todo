@@ -331,6 +331,9 @@ footer {
 }
 
 .chip {
+  font: inherit;
+  cursor: pointer;
+  line-height: 1.4;
   display: inline-block;
   max-width: 10rem;
   overflow: hidden;

@@ -230,15 +230,26 @@ pub fn App() -> impl IntoView {
                             .attachments
                             .iter()
                             .map(|a| {
-                                let href = format!("data:application/octet-stream;base64,{}", a.data);
+                                let data = a.data.clone();
+                                let mime = a.mime.clone();
                                 let name = a.name.clone();
                                 let label: String = if a.name.chars().count() > 18 {
                                     a.name.chars().take(18).collect::<String>() + "…"
                                 } else {
                                     a.name.clone()
                                 };
+                                let title = format!("{} — {}", name, mime);
                                 view! {
-                                    <a class="chip" href=href download=name.clone() title=name>{label}</a>
+                                    <button
+                                        type="button"
+                                        class="chip"
+                                        title=title
+                                        on:click=move |_| {
+                                            todo::preview_attachment(&data, &mime, &name);
+                                        }
+                                    >
+                                        {label}
+                                    </button>
                                 }
                             })
                             .collect_view();
