@@ -146,52 +146,61 @@ pub fn App() -> impl IntoView {
         }
     };
 
+    let pairing_url = |win: &web_sys::Window, tok: &str| -> String {
+        let loc = win.location();
+        let origin = loc.origin().unwrap_or_default();
+        let pathname = loc.pathname().unwrap_or_else(|_| "/".to_string());
+        let path = if pathname.is_empty() { "/".to_string() } else { pathname };
+        format!("{origin}{path}#pair={tok}")
+    };
+
+    let copy_to_clipboard = move |text: String, success_msg: &'static str, fallback_msg: &'static str| {
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let nav = win.navigator();
+        let has_clipboard = js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("clipboard"))
+            .map(|v| !v.is_undefined() && !v.is_null())
+            .unwrap_or(false);
+        if !has_clipboard {
+            show_token.set(true);
+            sync.pair_feedback.set(fallback_msg.into());
+            return;
+        }
+        let promise = nav.clipboard().write_text(&text);
+        spawn_local(async move {
+            match wasm_bindgen_futures::JsFuture::from(promise).await {
+                Ok(_) => {
+                    mark_copied();
+                    sync.pair_feedback.set(success_msg.into());
+                }
+                Err(_) => {
+                    show_token.set(true);
+                    sync.pair_feedback.set(fallback_msg.into());
+                }
+            }
+        });
+    };
+
     let copy_token = move |_| {
         let tok = sync.token_hex.get_untracked();
-        if let Some(win) = web_sys::window() {
-            let nav = win.navigator();
-            let clip = nav.clipboard();
-            let promise = clip.write_text(&tok);
-            spawn_local(async move {
-                match wasm_bindgen_futures::JsFuture::from(promise).await {
-                    Ok(_) => {
-                        mark_copied();
-                        sync.pair_feedback
-                            .set("Token copied — paste it on your other device.".into());
-                    }
-                    Err(_) => {
-                        show_token.set(true);
-                        sync.pair_feedback
-                            .set("Clipboard blocked — copy the revealed token manually.".into());
-                    }
-                }
-            });
-        }
+        copy_to_clipboard(
+            tok,
+            "Token copied — paste it on your other device.",
+            "Clipboard unavailable — copy the revealed token manually.",
+        );
     };
 
     // A link is far friendlier than a 64-character token: send it, tap it.
     let copy_link = move |_| {
         let tok = sync.token_hex.get_untracked();
         if let Some(win) = web_sys::window() {
-            let loc = win.location();
-            let origin = loc.origin().unwrap_or_else(|_| String::new());
-            let url = format!("{origin}/#pair={tok}");
-            let clip = win.navigator().clipboard();
-            let promise = clip.write_text(&url);
-            spawn_local(async move {
-                match wasm_bindgen_futures::JsFuture::from(promise).await {
-                    Ok(_) => {
-                        mark_copied();
-                        sync.pair_feedback
-                            .set("Link copied — send it to your other device.".into());
-                    }
-                    Err(_) => {
-                        show_token.set(true);
-                        sync.pair_feedback
-                            .set("Clipboard blocked — copy the token under Advanced.".into());
-                    }
-                }
-            });
+            let url = pairing_url(&win, &tok);
+            copy_to_clipboard(
+                url,
+                "Link copied — send it to your other device.",
+                "Clipboard unavailable — copy the token under Advanced.",
+            );
         }
     };
 
@@ -202,9 +211,7 @@ pub fn App() -> impl IntoView {
         Effect::new(move |_| {
             let tok = token_sig.get();
             if let Some(win) = web_sys::window() {
-                let loc = win.location();
-                let origin = loc.origin().unwrap_or_default();
-                let url = format!("{origin}/#pair={tok}");
+                let url = pairing_url(&win, &tok);
                 let global = js_sys::global();
                 if let Ok(f) =
                     js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("rustTodoQr"))
