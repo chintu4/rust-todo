@@ -127,6 +127,48 @@ pub fn b64_encode(data: &[u8]) -> String {
 /// Hand an attachment to the browser for preview. pwa.js owns the Blob and
 /// object-URL work; this only passes the base64 through, so the Rust side does
 /// not need web-sys Blob or Url bindings.
+#[allow(dead_code)]
+fn b64_value(c: u8) -> Option<u32> {
+    match c {
+        b'A'..=b'Z' => Some((c - b'A') as u32),
+        b'a'..=b'z' => Some((c - b'a') as u32 + 26),
+        b'0'..=b'9' => Some((c - b'0') as u32 + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Base64 decode, used by the sync wire format.
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for quad in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        let mut pad = 0usize;
+        for (i, &c) in quad.iter().enumerate() {
+            if c == b'=' {
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                vals[i] = b64_value(c)?;
+            }
+        }
+        let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((triple >> 16) as u8);
+        if pad < 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
+}
+
 pub fn preview_attachment(b64: &str, mime: &str, name: &str) {
     let global = js_sys::global();
     let Ok(f) = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("rustTodoPreview"))

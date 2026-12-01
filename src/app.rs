@@ -36,6 +36,8 @@ fn status_view(raw: &str) -> (&'static str, &'static str) {
     let s = raw.to_ascii_lowercase();
     if s.contains("synced") {
         ("Synced", "ok")
+    } else if s.contains("sending") {
+        ("Sending…", "wait")
     } else if s.contains("waiting") || s.contains("connect") || s.contains("paired") {
         ("Linked — waiting", "wait")
     } else if s.contains("offline")
@@ -250,6 +252,22 @@ pub fn App() -> impl IntoView {
                     {move || status_view(&sync.status.get()).0}
                 </span>
             </header>
+
+            {move || {
+                let s = sync.status.get().to_ascii_lowercase();
+                let busy = s.contains("sending")
+                    || s.contains("connecting")
+                    || s.contains("reconnecting");
+                if busy {
+                    Some(view! {
+                        <div class="progress" role="progressbar" aria-label="Syncing">
+                            <span></span>
+                        </div>
+                    })
+                } else {
+                    None
+                }
+            }}
 
             <details class="panel">
                 <summary>"Sync with another device"</summary>

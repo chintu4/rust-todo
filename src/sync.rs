@@ -483,13 +483,18 @@ fn send_encrypted(inner: &Rc<Inner>, msg: &SyncPayload) -> bool {
         s: inner.sender.clone(),
         q: seq,
         e: epoch,
-        n: hex_encode(&iv),
-        c: hex_encode(&ct),
+        // base64, not hex: hex doubles the ciphertext, and with a 96 KB
+        // attachment inside the state that is the difference between a
+        // 170 KB frame and a 340 KB one.
+        n: crate::todo::b64_encode(&iv),
+        c: crate::todo::b64_encode(&ct),
     };
     let Ok(json) = serde_json::to_vec(&wire) else {
         return false;
     };
 
+    let kb = json.len().div_ceil(1024);
+    inner.status.set(format!("sending {kb} KB…"));
     send_raw(inner, &mqtt_publish(&topic, &json))
 }
 
@@ -548,7 +553,10 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
     let Some(keys) = inner.keys() else {
         return;
     };
-    let (Some(iv), Some(ct)) = (hex_decode(&wire.n), hex_decode(&wire.c)) else {
+    let (Some(iv), Some(ct)) = (
+        crate::todo::b64_decode(&wire.n),
+        crate::todo::b64_decode(&wire.c),
+    ) else {
         return;
     };
     if iv.len() != 12 {
