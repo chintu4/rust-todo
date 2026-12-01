@@ -553,15 +553,15 @@ pub fn App() -> impl IntoView {
                                             }
                                                 .into_any()
                                         } else {
+                                            let for_click = current.clone();
                                             view! {
                                                 <span
                                                     class="task-text"
                                                     title="Tap to edit"
                                                     on:click={
-                                                        let text = current.clone();
                                                         let id = id_text.clone();
                                                         move |_| {
-                                                            edit_text.set(text.clone());
+                                                            edit_text.set(for_click.clone());
                                                             editing.set(Some(id.clone()));
                                                         }
                                                     }
