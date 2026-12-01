@@ -16,6 +16,9 @@ js-sys = "0.3"
 aes-gcm = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
+# aes-gcm pulls in getrandom via rand_core; on wasm32-unknown-unknown it needs
+# the js backend or the build fails outright.
+getrandom = { version = "0.2", features = ["js"] }
 web-sys = { version = "0.3.107", features = [
   "Window",
   "Document",
