@@ -558,9 +558,10 @@ pub fn App() -> impl IntoView {
                                                     class="task-text"
                                                     title="Tap to edit"
                                                     on:click={
+                                                        let text = current.clone();
                                                         let id = id_text.clone();
                                                         move |_| {
-                                                            edit_text.set(current.clone());
+                                                            edit_text.set(text.clone());
                                                             editing.set(Some(id.clone()));
                                                         }
                                                     }
