@@ -98,10 +98,19 @@ impl Filter {
 /// Generates a collision-free 64-bit random hex ID using Web Crypto CSPRNG.
 pub fn new_id() -> String {
     let mut buf = [0u8; 8];
+    let mut ok = false;
     if let Some(win) = window() {
         if let Ok(crypto) = win.crypto() {
-            let _ = crypto.get_random_values_with_u8_array(&mut buf);
+            ok = crypto.get_random_values_with_u8_array(&mut buf).is_ok();
         }
+    }
+    // Without CSPRNG every id would be "0000000000000000", and two tasks
+    // created in the same session would merge into one on every sync. Fall
+    // back to time mixed with Math.random rather than shipping duplicates.
+    if !ok || buf.iter().all(|b| *b == 0) {
+        let now = js_sys::Date::now() as u64;
+        let rnd = (js_sys::Math::random() * 1e16) as u64;
+        buf.copy_from_slice(&(now ^ rnd).to_be_bytes());
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(16);
