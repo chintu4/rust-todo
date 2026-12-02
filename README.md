@@ -7,6 +7,32 @@ sync through a **public MQTT broker**.
 
 Live: <https://rust-todo-8mg.pages.dev>
 
+## Privacy is the point
+
+This app was built privacy-first, not privacy-added-later.
+
+- **End-to-end encrypted — tasks *and* files.** Every task, subtask, due date
+  and attachment is encrypted in your browser with AES-256-GCM before it
+  leaves the device. The key is derived with HKDF-SHA256 from a pairing token
+  that never leaves your two devices.
+- **The relay cannot read anything.** The broker receives a hashed room id and
+  ciphertext. There is no account, no email, and no server-side copy of your
+  list — whoever runs the broker has nothing to hand over.
+- **Files are encrypted too.** Attachments are content-addressed (SHA-256) and
+  published as separate encrypted blobs on a per-file topic. No plaintext file
+  ever touches the network.
+- **Encrypted at rest as well.** Your list is stored in `localStorage` as
+  ciphertext, and each attachment blob has its own encrypted entry.
+- **Tampering and replay are rejected.** Every frame binds the room, epoch,
+  sender and sequence into the AEAD's associated data. A stale or altered
+  frame is dropped, and a device on an old build is told so explicitly rather
+  than silently failing.
+- **Nothing to sign up for.** No account, no telemetry, no analytics, no
+  third-party scripts. The page loads only its own assets.
+
+Privacy is not the same as anonymity, though — read the next section for what
+the broker can still observe.
+
 ---
 
 > ## Read this first: sync uses a public link and a public broker
