@@ -1189,6 +1189,10 @@ fn handle_packet(inner: &Rc<Inner>, packet: &[u8], topic_sub: &str, gen: u64) {
             }
             flush_pending_attachments(inner);
             request_missing_attachments(inner);
+            // Announce ourselves immediately. The heartbeat only fires every
+            // 15s, so without this the other device keeps showing "1/1" for up
+            // to a quarter of a minute after this one appears.
+            let _ = send_encrypted(inner, &SyncPayload::Ping);
             schedule_sync_handshake(inner.clone(), gen);
         }
         0x30 => {
