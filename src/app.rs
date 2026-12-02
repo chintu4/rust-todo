@@ -249,13 +249,15 @@ pub fn App() -> impl IntoView {
             .filter(|t| current.matches(t))
             .collect();
         items.sort_by(|a, b| {
-            let rank = |t: &Todo| -> (u8, &str) {
+            // Owned strings: a closure cannot tie the returned &str to its
+            // argument's lifetime.
+            let rank = |t: &Todo| -> (u8, String) {
                 if t.completed {
-                    (2, t.due.as_deref().unwrap_or(""))
+                    (2, t.due.clone().unwrap_or_default())
                 } else if let Some(ref d) = t.due {
-                    (0, d.as_str())
+                    (0, d.clone())
                 } else {
-                    (1, "")
+                    (1, String::new())
                 }
             };
             rank(a).cmp(&rank(b))

@@ -1201,7 +1201,7 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
 
     let paired_on_boot = url_pair_token.is_some();
     let token = url_pair_token
-        .or(stored_token)
+        .or(stored_token.clone())
         .unwrap_or_else(|| {
             let fresh = new_token_hex();
             ls_set(K_TOKEN, &fresh);
