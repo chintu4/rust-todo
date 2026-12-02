@@ -4,6 +4,11 @@
 you write and attach is encrypted in your browser before it leaves the device.
 The relay only ever holds ciphertext.
 
+A todo app written entirely in Rust, compiled to WebAssembly and rendered with
+[Leptos](https://leptos.dev). No backend, no JavaScript bundle to maintain —
+the browser runs the Rust binary, tasks persist in `localStorage`, and devices
+sync through a public MQTT broker.
+
 Live: <https://rust-todo-8mg.pages.dev>
 
 ## Privacy is the point
@@ -33,13 +38,6 @@ Privacy is not the same as anonymity, though — read the next section for what
 the broker can still observe.
 
 ---
-
-## How it is built
-
-A todo app written entirely in Rust, compiled to WebAssembly and rendered with
-[Leptos](https://leptos.dev). No backend, no JavaScript bundle to maintain —
-the browser runs the Rust binary, tasks persist in `localStorage`, and devices
-sync through a public MQTT broker.
 
 > ## Read this first: sync uses a public link and a public broker
 >
