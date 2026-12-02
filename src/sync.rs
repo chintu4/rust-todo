@@ -595,7 +595,9 @@ fn send_encrypted(inner: &Rc<Inner>, msg: &SyncPayload) -> bool {
             // Retained QoS 0 (0x31) lets sleeping peers catch up immediately on reconnect.
             mqtt_publish_retained(&topic, &json)
         }
-        SyncPayload::SyncReq => mqtt_publish(&topic, &json),
+        // Presence and handshake are fire-and-forget: nothing to retain, and
+        // retaining a Ping would leave a stale "I am here" on the broker.
+        SyncPayload::SyncReq | SyncPayload::Ping => mqtt_publish(&topic, &json),
     };
     send_raw(inner, &pkt)
 }
