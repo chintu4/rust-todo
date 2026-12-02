@@ -2,15 +2,54 @@
 
 A todo app written entirely in Rust, compiled to WebAssembly and rendered with
 [Leptos](https://leptos.dev). No backend, no JavaScript bundle to maintain —
-the browser runs the Rust binary, and todos persist in `localStorage`.
+the browser runs the Rust binary, tasks persist in `localStorage`, and devices
+sync through a **public MQTT broker**.
+
+Live: <https://rust-todo-8mg.pages.dev>
+
+---
+
+> ## Read this first: sync uses a public link and a public broker
+>
+> There is no server, mine or yours. Two devices find each other on a **free,
+> public MQTT broker** — `broker.emqx.io`, falling back to `broker.hivemq.com`.
+> That is shared public infrastructure: no account, no SLA, no privacy
+> agreement, and it could disappear tomorrow.
+>
+> What that means in practice:
+>
+> - **Content is end-to-end encrypted.** The broker holds AES-256-GCM
+>   ciphertext under a hashed room id. It cannot read your tasks or your files.
+> - **Metadata is not hidden.** The broker sees your IP address, when you
+>   connect, and the size and timing of every message. Traffic analysis is
+>   outside what encryption can fix here.
+> - **The pairing link *is* the key.** It carries the room token in the URL
+>   fragment, and the QR code encodes the same link. Anyone you send it to —
+>   or anyone who photographs the QR — can read *and change* your list. Send
+>   it only to your own devices.
+> - **Retained attachments stay on the broker.** Files are published with the
+>   retain flag so a device that was asleep can still fetch them, which means
+>   that ciphertext rests on third-party storage until it is overwritten.
+> - **Nothing is guaranteed.** Messages are QoS 0: the broker may drop, delay
+>   or throttle them, and delivery is never acknowledged.
+>
+> **Intended use:** a personal task list shared between your own devices.
+> **Not** suitable for anything sensitive, for sharing with other people, or
+> as the only copy of your data — save a backup from the Backup panel, and
+> keep in mind that clearing site data erases everything.
+>
+> Want to remove the public broker from the picture? Self-host a broker and
+> point `BROKERS` in `src/sync.rs` at it.
 
 ## What it does
 
-- Add a todo with the Add button or Enter
-- Toggle done with the checkbox
-- Delete a single todo, or clear all completed ones
-- Filter by All / Active / Done
-- Survives a page reload, stored under the `rust-todo.v1` key
+- Add, edit in place, complete and delete tasks, with undo on delete
+- Subtasks and due dates, with overdue badges
+- Attach files (96 KB each), previewed in the browser
+- Two devices sync end to end encrypted, paired by link or QR code
+- Works offline; edits and uploads flush when the connection returns
+- Save and restore a complete backup file
+- Installable as a PWA
 
 ## Requirements
 
