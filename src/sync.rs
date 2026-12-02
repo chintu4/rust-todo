@@ -22,7 +22,11 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{BinaryType, WebSocket};
 
+use crate::pure::{encode_len, read_len};
 use crate::todo::{self, Todo};
+
+// Re-exported so call sites keep using crate::sync::att_id.
+pub use crate::pure::att_id;
 
 // ------------------------------------------------------------- diagnostics
 
@@ -429,40 +433,6 @@ fn schedule_after(ms: i32, cb: impl FnOnce() + 'static) {
 }
 
 // ---------------------------------------------------------------- MQTT 3.1.1
-
-fn encode_len(mut len: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let mut byte = (len % 128) as u8;
-        len /= 128;
-        if len > 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if len == 0 {
-            break;
-        }
-    }
-    out
-}
-
-fn read_len(bytes: &[u8], pos: &mut usize) -> Option<usize> {
-    let mut multiplier = 1usize;
-    let mut value = 0usize;
-    loop {
-        let byte = *bytes.get(*pos)?;
-        *pos += 1;
-        value += ((byte & 0x7f) as usize) * multiplier;
-        if byte & 0x80 == 0 {
-            break;
-        }
-        multiplier *= 128;
-        if multiplier > 128 * 128 * 128 {
-            return None;
-        }
-    }
-    Some(value)
-}
 
 fn push_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
@@ -949,13 +919,6 @@ fn start_ping(inner: Rc<Inner>) {
 
 /// Content address: 16 hex chars of SHA-256 of the bytes, so identical files
 /// dedupe and the id binds the ciphertext to the content.
-pub fn att_id(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    let digest = h.finalize();
-    hex_encode(&digest[..8])
-}
-
 fn att_topic(room_hex: &str, id: &str) -> String {
     format!("{TOPIC_PREFIX}{room_hex}/att/{id}")
 }

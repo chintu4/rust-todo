@@ -5,6 +5,12 @@ edition = "2021"
 description = "A privacy-hardened todo app in Rust and Leptos with client-side E2EE sync and session auto-reconnect"
 license = "MIT"
 
+# Host-testable library: pure.rs only, no web dependencies.
+# `cargo test --lib` runs the byte-level tests on any machine.
+[lib]
+name = "rust_todo_pure"
+path = "src/lib.rs"
+
 [dependencies]
 leptos = { version = "0.8.23", features = ["csr"] }
 console_error_panic_hook = "0.1.7"

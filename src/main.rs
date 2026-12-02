@@ -1,4 +1,5 @@
 mod app;
+mod pure;
 mod sync;
 mod todo;
 

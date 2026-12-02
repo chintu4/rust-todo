@@ -139,75 +139,8 @@ pub fn new_id() -> String {
 // ------------------------------------------------------------------- base64
 // Hand-rolled to avoid a dependency for one function.
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub fn b64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64[(triple >> 18) as usize & 0x3f] as char);
-        out.push(B64[(triple >> 12) as usize & 0x3f] as char);
-        out.push(if chunk.len() > 1 {
-            B64[(triple >> 6) as usize & 0x3f] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[triple as usize & 0x3f] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-/// Hand an attachment to the browser for preview. pwa.js owns the Blob and
-/// object-URL work; this only passes the base64 through, so the Rust side does
-/// not need web-sys Blob or Url bindings.
-#[allow(dead_code)]
-fn b64_value(c: u8) -> Option<u32> {
-    match c {
-        b'A'..=b'Z' => Some((c - b'A') as u32),
-        b'a'..=b'z' => Some((c - b'a') as u32 + 26),
-        b'0'..=b'9' => Some((c - b'0') as u32 + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-/// Base64 decode, used by the sync wire format.
-pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.len() % 4 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for quad in bytes.chunks(4) {
-        let mut vals = [0u32; 4];
-        let mut pad = 0usize;
-        for (i, &c) in quad.iter().enumerate() {
-            if c == b'=' {
-                pad += 1;
-                vals[i] = 0;
-            } else {
-                vals[i] = b64_value(c)?;
-            }
-        }
-        let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
-        out.push((triple >> 16) as u8);
-        if pad < 2 {
-            out.push((triple >> 8) as u8);
-        }
-        if pad < 1 {
-            out.push(triple as u8);
-        }
-    }
-    Some(out)
-}
+// Base64 lives in pure.rs so it can be unit tested without a browser.
+pub use crate::pure::{b64_decode, b64_encode};
 
 pub fn preview_attachment(b64: &str, mime: &str, name: &str) {
     let global = js_sys::global();

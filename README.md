@@ -80,6 +80,21 @@ the broker can still observe.
 - Save and restore a complete backup file
 - Installable as a PWA
 
+## Running the tests
+
+The wire format lives in `src/pure.rs` — base64, the MQTT length varint and
+the attachment content hash. None of it touches the DOM, so it is unit tested
+on a normal machine, no browser or wasm toolchain needed:
+
+```sh
+cargo test --lib
+```
+
+The app binary itself cannot be tested this way: it is a `wasm32` target built
+on `leptos` and `web-sys`. Keeping the byte-level logic in a separate module is
+what makes the tests possible at all — if a change to `pure.rs` needs
+`window()`, it belongs somewhere else.
+
 ## Requirements
 
 - [Rust](https://rustup.rs) (stable)
