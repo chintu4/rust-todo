@@ -616,6 +616,7 @@ pub fn App() -> impl IntoView {
                         let delete_broadcast = broadcast_delete.clone();
                         let edit_broadcast = broadcast_edit.clone();
                         let step_broadcast = broadcast_edit.clone();
+                        let att_remove_broadcast = broadcast_edit.clone();
                         let id_due = item.id.clone();
                         let id_steps = item.id.clone();
                         let id_due_sum = item.id.clone();
@@ -790,7 +791,11 @@ pub fn App() -> impl IntoView {
                                                 a.name.clone()
                                             };
                                             let title = format!("{} — {}", name, mime);
+                                            let remove_id = att_id.clone();
+                                            let remove_row = id_chips.clone();
+                                            let remove_broadcast = att_remove_broadcast.clone();
                                             view! {
+                                              <span class="att">
                                                 <button
                                                     type="button"
                                                     class="chip"
@@ -814,6 +819,30 @@ pub fn App() -> impl IntoView {
                                                 >
                                                     {label}
                                                 </button>
+                                                <button
+                                                    type="button"
+                                                    class="att-del"
+                                                    title="Remove this file"
+                                                    aria-label="Remove attachment"
+                                                    on:click=move |_| {
+                                                        let ts = now_ms();
+                                                        let mut updated = None;
+                                                        todos
+                                                            .update(|list| {
+                                                                if let Some(t) = list.iter_mut().find(|t| t.id == remove_row) {
+                                                                    t.attachments.retain(|x| x.id != remove_id);
+                                                                    t.updated_at = ts;
+                                                                    updated = Some(t.clone());
+                                                                }
+                                                            });
+                                                        if let Some(u) = updated {
+                                                            (*remove_broadcast)(vec![u]);
+                                                        }
+                                                    }
+                                                >
+                                                    "×"
+                                                </button>
+                                              </span>
                                             }
                                         })
                                         .collect_view()

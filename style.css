@@ -813,3 +813,31 @@ footer {
     background: #1f1315;
   }
 }
+
+/* Attachment chip with its own remove control */
+.att {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  margin: 0.15rem 0.35rem 0.15rem 0;
+  flex-shrink: 0;
+}
+
+.att .chip {
+  margin: 0;
+}
+
+.att-del {
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 0.95rem;
+  line-height: 1;
+  padding: 0 0.35rem;
+  min-height: 1.75rem;
+  cursor: pointer;
+}
+
+.att-del:hover {
+  color: var(--accent);
+}
