@@ -6,8 +6,7 @@ The relay only ever holds ciphertext.
 
 A todo app written entirely in Rust, compiled to WebAssembly and rendered with
 [Leptos](https://leptos.dev). No backend, no JavaScript bundle to maintain —
-the browser runs the Rust binary, tasks persist in `localStorage`, and devices
-sync through a public MQTT broker.
+the browser runs the Rust binary, and todos persist in `localStorage`.
 
 Live: <https://rust-todo-8mg.pages.dev>
 
