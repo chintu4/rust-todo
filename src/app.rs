@@ -314,6 +314,9 @@ pub fn App() -> impl IntoView {
                 return;
             };
             let promise = file.text();
+            // fresh clone per call: the async block consumes it, and the
+            // handler itself has to stay callable more than once
+            let broadcast = broadcast.clone();
             spawn_local(async move {
                 let Ok(value) = wasm_bindgen_futures::JsFuture::from(promise).await else {
                     backup_msg.set("Could not read that file".into());
