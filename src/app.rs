@@ -361,6 +361,101 @@ pub fn App() -> impl IntoView {
         }
     };
 
+    // --- WebMCP: expose the list to browser agents ----------------------
+    // pwa.js registers these as tools when document.modelContext exists. The
+    // closures leak deliberately: the app lives as long as the page, and
+    // forgetting them is what keeps the JS callbacks callable.
+    {
+        use wasm_bindgen::closure::Closure;
+        use wasm_bindgen::JsValue;
+
+        let todos_sig = todos;
+        let agent_broadcast = sync.broadcast_upsert.clone();
+
+        let list_fn = Closure::<dyn Fn() -> JsValue>::new(move || {
+            let items = todos_sig.get_untracked();
+            let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string());
+            JsValue::from_str(&json)
+        });
+
+        let add_fn = {
+            let b = agent_broadcast.clone();
+            Closure::<dyn Fn(String) -> JsValue>::new(move |text: String| {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return JsValue::from_str("");
+                }
+                let id = todo::new_id();
+                let item = Todo::new(id.clone(), text, now_ms());
+                let mut created = None;
+                todos_sig.update(|list| {
+                    list.push(item.clone());
+                    created = Some(item.clone());
+                });
+                if let Some(c) = created {
+                    (*b)(vec![c]);
+                }
+                JsValue::from_str(&id)
+            })
+        };
+
+        let complete_fn = {
+            let b = agent_broadcast.clone();
+            Closure::<dyn Fn(String, bool) -> JsValue>::new(move |id: String, done: bool| {
+                let ts = now_ms();
+                let mut updated = None;
+                todos_sig.update(|list| {
+                    if let Some(t) = list.iter_mut().find(|t| t.id == id) {
+                        t.completed = done;
+                        t.updated_at = ts;
+                        updated = Some(t.clone());
+                    }
+                });
+                match updated {
+                    Some(u) => {
+                        (*b)(vec![u]);
+                        JsValue::TRUE
+                    }
+                    None => JsValue::FALSE,
+                }
+            })
+        };
+
+        let remove_fn = {
+            let b = agent_broadcast.clone();
+            Closure::<dyn Fn(String) -> JsValue>::new(move |id: String| {
+                let ts = now_ms();
+                let mut tombstoned = None;
+                todos_sig.update(|list| {
+                    if let Some(t) = list.iter_mut().find(|t| t.id == id) {
+                        t.deleted = true;
+                        t.updated_at = ts;
+                        tombstoned = Some(t.clone());
+                    }
+                });
+                match tombstoned {
+                    Some(u) => {
+                        (*b)(vec![u]);
+                        JsValue::TRUE
+                    }
+                    None => JsValue::FALSE,
+                }
+            })
+        };
+
+        let api = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&api, &JsValue::from_str("list"), list_fn.as_ref().unchecked_ref());
+        let _ = js_sys::Reflect::set(&api, &JsValue::from_str("add"), add_fn.as_ref().unchecked_ref());
+        let _ = js_sys::Reflect::set(&api, &JsValue::from_str("complete"), complete_fn.as_ref().unchecked_ref());
+        let _ = js_sys::Reflect::set(&api, &JsValue::from_str("remove"), remove_fn.as_ref().unchecked_ref());
+        let _ = js_sys::Reflect::set(&js_sys::global(), &JsValue::from_str("rustTodoAgent"), &api);
+
+        list_fn.forget();
+        add_fn.forget();
+        complete_fn.forget();
+        remove_fn.forget();
+    }
+
     let visible = Memo::new(move |_| {
         let current = filter.get();
         let mut items: Vec<Todo> = todos

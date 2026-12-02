@@ -109,6 +109,118 @@ window.rustTodoDownload = function (name, text) {
   }
 };
 
+// --------------------------------------------------------------- WebMCP
+// Expose the task list to browser agents. The tools resolve
+// window.rustTodoAgent lazily, because the WebAssembly app may not have
+// mounted when this script runs.
+(function () {
+  if (!("modelContext" in document) || !document.modelContext) return;
+
+  function api() {
+    return window.rustTodoAgent || null;
+  }
+
+  function unavailable() {
+    return {
+      content: [{ type: "text", text: "The todo app is not ready yet." }],
+    };
+  }
+
+  try {
+    document.modelContext.registerTool({
+      name: "list_tasks",
+      description:
+        "Lists every task in the user's private todo list, with id, text, completion state and due date.",
+      inputSchema: { type: "object", properties: {} },
+      execute: async () => {
+        var a = api();
+        if (!a) return unavailable();
+        return {
+          content: [{ type: "text", text: a.list() }],
+        };
+      },
+    });
+
+    document.modelContext.registerTool({
+      name: "add_task",
+      description: "Adds a new task to the user's todo list.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          text: { type: "string", description: "What the task is" },
+        },
+        required: ["text"],
+      },
+      execute: async ({ text }) => {
+        var a = api();
+        if (!a) return unavailable();
+        var id = a.add(String(text || ""));
+        return {
+          content: [
+            {
+              type: "text",
+              text: id ? "Added task " + id : "Could not add an empty task.",
+            },
+          ],
+        };
+      },
+    });
+
+    document.modelContext.registerTool({
+      name: "complete_task",
+      description: "Marks a task complete or incomplete by its id.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Task id from list_tasks" },
+          done: { type: "boolean", description: "true to complete", default: true },
+        },
+        required: ["id"],
+      },
+      execute: async ({ id, done = true }) => {
+        var a = api();
+        if (!a) return unavailable();
+        var ok = a.complete(String(id), Boolean(done));
+        return {
+          content: [
+            {
+              type: "text",
+              text: ok ? "Updated task " + id : "No task with id " + id,
+            },
+          ],
+        };
+      },
+    });
+
+    document.modelContext.registerTool({
+      name: "delete_task",
+      description: "Deletes a task by its id.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Task id from list_tasks" },
+        },
+        required: ["id"],
+      },
+      execute: async ({ id }) => {
+        var a = api();
+        if (!a) return unavailable();
+        var ok = a.remove(String(id));
+        return {
+          content: [
+            {
+              type: "text",
+              text: ok ? "Deleted task " + id : "No task with id " + id,
+            },
+          ],
+        };
+      },
+    });
+  } catch (e) {
+    console.error("[rust-todo] WebMCP registration failed:", e);
+  }
+})();
+
 // Draw the pairing QR. The library is vendored (pwa/qrcode.js) because the
 // CSP allows no CDN, and it exposes a browser global rather than an export.
 window.rustTodoQr = function (text, canvasId, attempt) {
