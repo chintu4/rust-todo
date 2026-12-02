@@ -42,6 +42,10 @@ const BROKERS: &[&str] = &[
 ];
 const SALT: &[u8] = b"rust-todo-v2";
 const TOPIC_PREFIX: &str = "rust-todo/v2/";
+/// Bump when the envelope or payload shape changes incompatibly. A device
+/// speaking a different version is told so, instead of failing to decrypt
+/// and looking like "sync is broken".
+const WIRE_VERSION: u8 = 3;
 const K_TOKEN: &str = "rust-todo.v2.token";
 const K_EPOCH: &str = "rust-todo.v2.epoch";
 const K_SEQ: &str = "rust-todo.v2.seq";
@@ -305,15 +309,18 @@ enum SyncPayload {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Wire {
+    /// Envelope version. Missing (0) means a build from before versioning.
+    #[serde(default)]
+    v: u8,
     /// sender id, 8 hex chars
     s: String,
     /// per-sender monotonic sequence
     q: u64,
     /// epoch
     e: u64,
-    /// 12-byte iv, hex
+    /// 12-byte iv, base64
     n: String,
-    /// ciphertext, hex
+    /// ciphertext, base64
     c: String,
 }
 
@@ -573,6 +580,7 @@ fn send_encrypted(inner: &Rc<Inner>, msg: &SyncPayload) -> bool {
     };
 
     let wire = Wire {
+        v: WIRE_VERSION,
         s: inner.sender.clone(),
         q: seq,
         e: epoch,
@@ -650,6 +658,16 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
     let Ok(wire) = serde_json::from_slice::<Wire>(payload) else {
         return;
     };
+    if wire.v != WIRE_VERSION {
+        log_err(&format!(
+            "ignoring frame: wire version {} but this build speaks {}",
+            wire.v, WIRE_VERSION
+        ));
+        inner
+            .status
+            .set("Other device is on a different version — reload both".into());
+        return;
+    }
     if wire.s == inner.sender {
         return;
     }
