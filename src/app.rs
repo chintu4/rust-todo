@@ -658,6 +658,7 @@ pub fn App() -> impl IntoView {
 
                         let id_overdue = item.id.clone();
                         let id_due_badge = item.id.clone();
+                        let id_steps_badge = item.id.clone();
 
                         let is_completed = move || {
                             todos
@@ -869,6 +870,25 @@ pub fn App() -> impl IntoView {
                                         };
                                         view! { <span class=cls>{label}</span> }
                                     })
+                                }}
+                                {move || {
+                                    let steps = todos
+                                        .get()
+                                        .iter()
+                                        .find(|t| t.id == id_steps_badge)
+                                        .map(|t| t.subtasks.clone())
+                                        .unwrap_or_default();
+                                    if steps.is_empty() {
+                                        return None;
+                                    }
+                                    let total = steps.len();
+                                    let done = steps.iter().filter(|s| s.done).count();
+                                    let cls = if done == total {
+                                        "steps-badge complete"
+                                    } else {
+                                        "steps-badge"
+                                    };
+                                    Some(view! { <span class=cls>{format!("{done}/{total} steps")}</span> })
                                 }}
                                 <details class="row-more">
                                     <summary>
