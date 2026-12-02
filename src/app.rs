@@ -274,7 +274,7 @@ pub fn App() -> impl IntoView {
             };
             match serde_json::to_string(&file) {
                 Ok(json) => {
-                    let name = format!("rust-todo-backup-{}.json", today_iso());
+                    let name = format!("rust-todo-backup-{}.json", todo::today_iso());
                     todo::download_text(&name, &json);
                     backup_msg.set(format!("Saved {n_tasks} tasks and {n_files} files"));
                 }
