@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://rust-todo-8mg.pages.dev/sitemap.xml

@@ -884,3 +884,14 @@ footer {
   padding: 0.2rem 0.55rem;
   white-space: nowrap;
 }
+
+/* Static loading shell — replaced once the app mounts */
+#boot h1 {
+  font-size: 1.5rem;
+  margin: 0 0 0.5rem;
+  color: var(--text);
+}
+
+#boot p {
+  margin: 0 0 0.5rem;
+}
