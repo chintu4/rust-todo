@@ -89,6 +89,26 @@ window.rustTodoPreview = function (b64, mime, name) {
   }
 };
 
+// Save a text file (used by the backup export). Blob + anchor, so no
+// server round-trip and nothing to clean up beyond the object URL.
+window.rustTodoDownload = function (name, text) {
+  try {
+    var blob = new Blob([text], { type: "application/json" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = name || "backup.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 30000);
+  } catch (e) {
+    console.error("[rust-todo] download failed:", e);
+  }
+};
+
 // Draw the pairing QR. The library is vendored (pwa/qrcode.js) because the
 // CSP allows no CDN, and it exposes a browser global rather than an export.
 window.rustTodoQr = function (text, canvasId, attempt) {

@@ -226,6 +226,47 @@ pub fn preview_attachment(b64: &str, mime: &str, name: &str) {
     );
 }
 
+
+// --------------------------------------------------------------- backups
+
+/// Bump when the backup shape changes incompatibly.
+pub const BACKUP_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupAttachment {
+    pub id: String,
+    /// base64 of the raw bytes
+    pub data: String,
+}
+
+/// A complete, self-contained copy of everything: tasks plus every file they
+/// reference. Without this, clearing site data loses the lot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupFile {
+    pub version: u32,
+    pub exported_at: f64,
+    pub todos: Vec<Todo>,
+    #[serde(default)]
+    pub attachments: Vec<BackupAttachment>,
+}
+
+/// Hand a text file to the browser to save. pwa.js owns the Blob plumbing.
+pub fn download_text(name: &str, text: &str) {
+    let global = js_sys::global();
+    let Ok(f) = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("rustTodoDownload"))
+    else {
+        return;
+    };
+    let Ok(func) = f.dyn_into::<js_sys::Function>() else {
+        return;
+    };
+    let _ = func.call2(
+        &wasm_bindgen::JsValue::NULL,
+        &wasm_bindgen::JsValue::from_str(name),
+        &wasm_bindgen::JsValue::from_str(text),
+    );
+}
+
 fn storage() -> Option<web_sys::Storage> {
     window().and_then(|w| w.local_storage().ok().flatten())
 }

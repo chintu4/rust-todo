@@ -67,6 +67,7 @@ pub fn App() -> impl IntoView {
     let attach_target = RwSignal::new(None::<String>);
     let pending_undo = RwSignal::new(None::<PendingUndo>);
     let editing = RwSignal::new(None::<String>);
+    let backup_msg = RwSignal::new(String::new());
     let edit_text = RwSignal::new(String::new());
     let undo_gen = RwSignal::new(0_u64);
 
@@ -74,6 +75,7 @@ pub fn App() -> impl IntoView {
     let broadcast_add = sync.broadcast_upsert.clone();
     let broadcast_undo = sync.broadcast_upsert.clone();
     let broadcast_edit = sync.broadcast_upsert.clone();
+    let broadcast_import = sync.broadcast_upsert.clone();
     let upload_attachment = sync.upload_attachment.clone();
     let broadcast_toggle = sync.broadcast_upsert.clone();
     let broadcast_delete = sync.broadcast_upsert.clone();
@@ -241,6 +243,121 @@ pub fn App() -> impl IntoView {
         });
     }
 
+    // --- Backup ---------------------------------------------------------
+    let do_export = {
+        let todos_sig = todos;
+        let token_sig = sync.token_hex;
+        move |_| {
+            let items = todos_sig.get_untracked();
+            let token = token_sig.get_untracked();
+            let mut atts: Vec<todo::BackupAttachment> = Vec::new();
+            for t in &items {
+                for a in &t.attachments {
+                    if a.id.is_empty() || atts.iter().any(|x| x.id == a.id) {
+                        continue;
+                    }
+                    if let Some(bytes) = crate::sync::load_att_blob(&token, &a.id) {
+                        atts.push(todo::BackupAttachment {
+                            id: a.id.clone(),
+                            data: todo::b64_encode(&bytes),
+                        });
+                    }
+                }
+            }
+            let n_tasks = items.len();
+            let n_files = atts.len();
+            let file = todo::BackupFile {
+                version: todo::BACKUP_VERSION,
+                exported_at: now_ms(),
+                todos: items,
+                attachments: atts,
+            };
+            match serde_json::to_string(&file) {
+                Ok(json) => {
+                    let name = format!("rust-todo-backup-{}.json", today_iso());
+                    todo::download_text(&name, &json);
+                    backup_msg.set(format!("Saved {n_tasks} tasks and {n_files} files"));
+                }
+                Err(_) => backup_msg.set("Could not build the backup file".into()),
+            }
+        }
+    };
+
+    let open_import = move |_| {
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(el) = doc.get_element_by_id("import-input") {
+                if let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() {
+                    let _ = input.click();
+                }
+            }
+        }
+    };
+
+    let do_import = {
+        let todos_sig = todos;
+        let token_sig = sync.token_hex;
+        let broadcast = broadcast_import.clone();
+        move |_| {
+            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            let Some(el) = doc.get_element_by_id("import-input") else {
+                return;
+            };
+            let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() else {
+                return;
+            };
+            let Some(files) = input.files() else {
+                return;
+            };
+            let Some(file) = files.get(0) else {
+                return;
+            };
+            let promise = file.text();
+            spawn_local(async move {
+                let Ok(value) = wasm_bindgen_futures::JsFuture::from(promise).await else {
+                    backup_msg.set("Could not read that file".into());
+                    return;
+                };
+                let Some(text) = value.as_string() else {
+                    backup_msg.set("Could not read that file".into());
+                    return;
+                };
+                let Ok(backup) = serde_json::from_str::<todo::BackupFile>(&text) else {
+                    backup_msg.set("That is not a rust-todo backup file".into());
+                    return;
+                };
+                let token = token_sig.get_untracked();
+                for a in &backup.attachments {
+                    if let Some(bytes) = todo::b64_decode(&a.data) {
+                        crate::sync::save_att_blob(&token, &a.id, &bytes);
+                    }
+                }
+                let mut added = 0usize;
+                let mut bumped = 0usize;
+                todos_sig.update(|list| {
+                    for incoming in backup.todos.clone() {
+                        match list.iter_mut().find(|t| t.id == incoming.id) {
+                            Some(existing) => {
+                                if incoming.updated_at > existing.updated_at {
+                                    *existing = incoming;
+                                    bumped += 1;
+                                }
+                            }
+                            None => {
+                                list.push(incoming);
+                                added += 1;
+                            }
+                        }
+                    }
+                });
+                let all = todos_sig.get_untracked();
+                (*broadcast)(all);
+                backup_msg.set(format!("Restored: {added} new, {bumped} updated"));
+            });
+        }
+    };
+
     let visible = Memo::new(move |_| {
         let current = filter.get();
         let mut items: Vec<Todo> = todos
@@ -402,6 +519,38 @@ pub fn App() -> impl IntoView {
                 </div>
             </details>
 
+            <details class="panel">
+                <summary>"Backup"</summary>
+                <div class="panel-body">
+                    <p class="hint">
+                        "Your tasks live only in this browser. Clearing site data, or switching browsers, loses them — save a backup file first."
+                    </p>
+                    <div class="sync-row">
+                        <button class="primary" type="button" on:click=do_export>
+                            "Save a backup"
+                        </button>
+                    </div>
+                    <div class="sync-row">
+                        <button type="button" on:click=open_import>"Restore from backup"</button>
+                    </div>
+                    {move || {
+                        let m = backup_msg.get();
+                        if m.is_empty() {
+                            None
+                        } else {
+                            Some(view! { <p class="hint">{m}</p> })
+                        }
+                    }}
+                    <input
+                        id="import-input"
+                        type="file"
+                        accept=".json,application/json"
+                        class="hidden-file"
+                        on:change=do_import
+                    />
+                </div>
+            </details>
+
             <div class="new-todo">
                 <input
                     type="text"
@@ -445,7 +594,7 @@ pub fn App() -> impl IntoView {
                     if visible.get().is_empty() {
                         Some(view! {
                             <li class="empty">
-                                "No tasks yet. Type one above and press Enter."
+                                "No tasks yet — type one above. When you have some, save a backup from the Backup panel."
                             </li>
                         })
                     } else {
