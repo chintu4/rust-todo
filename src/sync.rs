@@ -49,6 +49,10 @@ const K_NODE: &str = "rust-todo.v2.node";
 const K_SEEN: &str = "rust-todo.v2.seen";
 const K_ENC_TODOS: &str = "rust-todo.v2.todos.enc";
 const K_PENDING_ATTS: &str = "rust-todo.v2.pending_atts";
+const K_KNOWN_PEERS: &str = "rust-todo.v2.known_peers";
+/// A device counts as active if heard from within this window. Two missed
+/// 15s heartbeats before it disappears from the count.
+const PEER_WINDOW_MS: f64 = 45_000.0;
 const ATT_PREFIX: &str = "rust-todo.v2.att.";
 const MAX_TODOS: usize = 2000;
 const TOMBSTONE_TTL_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
@@ -295,6 +299,8 @@ fn load_encrypted_todos(token_hex: &str) -> Vec<Todo> {
 enum SyncPayload {
     SyncReq,
     State(Vec<Todo>),
+    /// Presence heartbeat: "I am here". Carries nothing else.
+    Ping,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -331,6 +337,12 @@ struct Inner {
     ws: RefCell<Option<WebSocket>>,
     closures: RefCell<Option<SocketClosures>>,
     last_seen: RefCell<HashMap<String, u64>>,
+    /// sender id -> last heartbeat time
+    peers: RefCell<HashMap<String, f64>>,
+    /// every sender id ever seen, so "of N devices" survives a reload
+    known_peers: RefCell<Vec<String>>,
+    active_devices: RwSignal<usize>,
+    known_devices: RwSignal<usize>,
     pending_atts: RefCell<HashSet<String>>,
     requested_atts: RefCell<HashSet<String>>,
     sub_pkt_id: Cell<u16>,
@@ -695,6 +707,10 @@ fn handle_publish(inner: &Rc<Inner>, payload: &[u8]) {
         .set(format!("Paired · peer {} active", wire.s));
 
     match sync_msg {
+        SyncPayload::Ping => {
+            mark_peer(inner, &wire.s);
+            return;
+        }
         SyncPayload::SyncReq => {
             let items = inner.todos.get_untracked();
             if send_encrypted(inner, &SyncPayload::State(items)) {
@@ -892,6 +908,11 @@ fn start_ping(inner: Rc<Inner>) {
     let closure = Closure::<dyn FnMut()>::new(move || {
         if !send_raw(&inner_ping, &mqtt_ping()) {
             ensure_connected(&inner_ping);
+        } else {
+            // Presence: tell the room we are still here, and age out anyone
+            // who has gone quiet.
+            let _ = send_encrypted(&inner_ping, &SyncPayload::Ping);
+            refresh_device_counts(&inner_ping);
         }
     });
     if let Some(win) = web_sys::window() {
@@ -1127,6 +1148,39 @@ fn request_missing_attachments(inner: &Rc<Inner>) {
     }
 }
 
+/// Record a heartbeat and refresh the device counters.
+fn mark_peer(inner: &Rc<Inner>, sender: &str) {
+    let now = now_ms();
+    {
+        let mut peers = inner.peers.borrow_mut();
+        peers.insert(sender.to_string(), now);
+        peers.retain(|_, t| now - *t < PEER_WINDOW_MS);
+    }
+    {
+        let mut known = inner.known_peers.borrow_mut();
+        if !known.iter().any(|k| k == sender) {
+            known.push(sender.to_string());
+            if let Ok(json) = serde_json::to_string(&*known) {
+                ls_set(K_KNOWN_PEERS, &json);
+            }
+        }
+    }
+    refresh_device_counts(inner);
+}
+
+fn refresh_device_counts(inner: &Rc<Inner>) {
+    let now = now_ms();
+    let active = inner
+        .peers
+        .borrow()
+        .values()
+        .filter(|t| now - **t < PEER_WINDOW_MS)
+        .count();
+    // +1: this device is always active on its own screen
+    inner.active_devices.set(active + 1);
+    inner.known_devices.set(inner.known_peers.borrow().len() + 1);
+}
+
 /// One MQTT packet. Coalesced frames arrive here repeatedly.
 fn handle_packet(inner: &Rc<Inner>, packet: &[u8], topic_sub: &str, gen: u64) {
     let Some(&first) = packet.first() else {
@@ -1177,6 +1231,10 @@ pub struct SyncHandle {
     pub broadcast_upsert: SendWrapper<Rc<dyn Fn(Vec<Todo>)>>,
     pub pair_with_token: SendWrapper<Rc<dyn Fn(String) -> bool>>,
     pub unpair_and_reset: SendWrapper<Rc<dyn Fn()>>,
+    /// Devices heard from within the presence window, including this one.
+    pub active_devices: RwSignal<usize>,
+    /// Every device this one has ever seen, including this one.
+    pub known_devices: RwSignal<usize>,
     /// (content id, raw bytes) -> store locally and publish (or queue if offline); false if quota full
     pub upload_attachment: SendWrapper<Rc<dyn Fn(String, Vec<u8>) -> bool>>,
 }
@@ -1236,6 +1294,10 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         ls_set(K_NODE, &id);
         id
     });
+    let known_peers: Vec<String> = ls_get(K_KNOWN_PEERS)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+
     let last_seen: HashMap<String, u64> = if paired_on_boot {
         HashMap::new()
     } else {
@@ -1264,6 +1326,9 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         .map(|v| v.into_iter().collect())
         .unwrap_or_default();
 
+    let active_devices = RwSignal::new(1usize);
+    let known_devices = RwSignal::new(1usize);
+
     let inner = Rc::new(Inner {
         todos,
         token_hex,
@@ -1277,6 +1342,10 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         ws: RefCell::new(None),
         closures: RefCell::new(None),
         last_seen: RefCell::new(last_seen),
+        peers: RefCell::new(HashMap::new()),
+        known_peers: RefCell::new(known_peers),
+        active_devices,
+        known_devices,
         pending_atts: RefCell::new(pending_atts),
         requested_atts: RefCell::new(HashSet::new()),
         sub_pkt_id: Cell::new(10),
@@ -1429,6 +1498,8 @@ pub fn use_hardened_sync(todos: RwSignal<Vec<Todo>>) -> SyncHandle {
         broadcast_upsert: SendWrapper::new(broadcast),
         pair_with_token: SendWrapper::new(pair),
         unpair_and_reset: SendWrapper::new(unpair),
+        active_devices: inner.active_devices,
+        known_devices: inner.known_devices,
         upload_attachment: SendWrapper::new(upload_attachment),
     }
 }

@@ -400,6 +400,16 @@ pub fn App() -> impl IntoView {
                 <span class=move || format!("pill {}", status_view(&sync.status.get()).1)>
                     {move || status_view(&sync.status.get()).0}
                 </span>
+                <span
+                    class="devices"
+                    title="Devices active in the last 45 seconds, of every device seen"
+                >
+                    {move || {
+                        let active = sync.active_devices.get();
+                        let known = sync.known_devices.get().max(active);
+                        format!("{active}/{known} devices")
+                    }}
+                </span>
             </header>
 
             {move || {
