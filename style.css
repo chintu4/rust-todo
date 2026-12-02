@@ -846,7 +846,7 @@ footer {
 .steps-badge {
   display: inline-flex;
   align-items: center;
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   font-weight: 600;
   padding: 0.1rem 0.45rem;
   border-radius: 999px;
@@ -876,7 +876,7 @@ footer {
 }
 
 .devices {
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   font-weight: 600;
   color: var(--muted);
   border: 1px solid var(--border);
@@ -894,4 +894,40 @@ footer {
 
 #boot p {
   margin: 0 0 0.5rem;
+}
+
+/* Lighthouse tap-target audit: interactive controls need a 48px box.
+   Padding does the work so the visual size stays small. */
+button,
+a.chip,
+.att-del,
+.subtasks input[type="checkbox"],
+.todos input[type="checkbox"] {
+  min-height: 3rem;
+  min-width: 3rem;
+}
+
+.att-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.chip {
+  min-height: 3rem;
+  display: inline-flex;
+  align-items: center;
+}
+
+.row-more > summary {
+  min-height: 3rem;
+}
+
+.subtasks .subtask {
+  min-height: 3rem;
+}
+
+.add-step input {
+  min-height: 3rem;
 }
